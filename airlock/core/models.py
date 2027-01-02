@@ -1,0 +1,437 @@
+"""Strict Pydantic v2 data models and validation schemas for Airlock v1.0."""
+
+from __future__ import annotations
+
+import ntpath
+import posixpath
+import re
+from enum import Enum
+from typing import Literal, Optional
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from airlock.core.domain_matcher import normalize_pattern
+
+_TIME_HHMM_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+_HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+_APP_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._+\- ()]{0,120}\.exe$")
+
+ALLOWED_WALLPAPER_THEMES = {
+    "midnight_slate",
+    "deep_obsidian",
+    "nordic_indigo",
+    "emerald_focus",
+    "custom_image",
+}
+
+
+def normalize_app_name(raw: str) -> str:
+    """Normalize a Windows executable name or full path to a lowercase `<name>.exe`."""
+    if not isinstance(raw, str):
+        return ""
+    cleaned = raw.strip().strip('"').strip("'")
+    if not cleaned:
+        return ""
+
+    base = ntpath.basename(cleaned)
+    base = posixpath.basename(base).strip().lower()
+    if not base or base in (".", ".."):
+        return ""
+
+    if any(ch in base for ch in ('/', '\\', ':', '*', '?', '"', '<', '>', '|')) or any(
+        ord(ch) < 32 for ch in base
+    ):
+        return ""
+
+    if not base.endswith(".exe"):
+        if "." in base and base.rsplit(".", 1)[1] in ("bat", "cmd", "ps1", "msi", "lnk", "url"):
+            return ""
+        if not base.endswith(".exe"):
+            base = f"{base}.exe"
+
+    if not _APP_NAME_RE.match(base):
+        return ""
+    return base
+
+
+class ListMode(str, Enum):
+    BLOCKLIST = "blocklist"
+    WHITELIST = "whitelist"
+
+
+class TargetType(str, Enum):
+    WEBSITE = "website"
+    APP = "app"
+
+
+def normalize_list_items(items: list[str], target_type: TargetType) -> list[str]:
+    """Normalize, validate, and deduplicate list items according to `target_type`."""
+    seen: set[str] = set()
+    normalized: list[str] = []
+    for raw in items:
+        if not isinstance(raw, str):
+            raise ValueError("List items must be strings.")
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        if target_type == TargetType.WEBSITE:
+            val = normalize_pattern(stripped)
+            if not val:
+                raise ValueError(f"Invalid website domain pattern: {raw!r}")
+        else:
+            val = normalize_app_name(stripped)
+            if not val:
+                raise ValueError(f"Invalid Windows executable name: {raw!r}")
+        if val not in seen:
+            seen.add(val)
+            normalized.append(val)
+    return normalized
+
+
+class RuleListCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(..., min_length=1, max_length=100)
+    mode: ListMode
+    target_type: TargetType
+    items: list[str] = Field(default_factory=list)
+
+    @field_validator("name")
+    @classmethod
+    def _clean_name(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("List name cannot be blank.")
+        return cleaned
+
+    @model_validator(mode="after")
+    def _validate_items(self) -> "RuleListCreate":
+        self.items = normalize_list_items(self.items, self.target_type)
+        return self
+
+
+class RuleListUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: Optional[str] = Field(default=None, min_length=1, max_length=100)
+    mode: Optional[ListMode] = None
+    target_type: Optional[TargetType] = None
+    items: Optional[list[str]] = None
+
+    @field_validator("name")
+    @classmethod
+    def _clean_name(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("List name cannot be blank.")
+        return cleaned
+
+
+class RuleList(BaseModel):
+    id: int
+    name: str
+    mode: ListMode
+    target_type: TargetType
+    items: list[str]
+    created_at: str
+    updated_at: str
+
+
+class ScheduleCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    task_name: str = Field(..., min_length=1, max_length=120)
+    days_of_week: list[int] = Field(default_factory=list)
+    day_of_week: Optional[int] = Field(default=None, ge=0, le=6)
+    start_time: str
+    end_time: str
+    is_break: bool = False
+    list_id: Optional[int] = None
+    list_ids: list[int] = Field(default_factory=list)
+    color: str = "#3b82f6"
+    enabled: bool = True
+
+    @field_validator("task_name")
+    @classmethod
+    def _clean_task_name(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("Task name cannot be blank.")
+        return cleaned
+
+    @field_validator("start_time", "end_time")
+    @classmethod
+    def _validate_hhmm(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not _TIME_HHMM_RE.match(cleaned):
+            raise ValueError(f"Time must be in 24-hour HH:MM format, got {v!r}")
+        return cleaned
+
+    @field_validator("color")
+    @classmethod
+    def _validate_color(cls, v: str) -> str:
+        cleaned = v.strip().lower()
+        if not _HEX_COLOR_RE.match(cleaned):
+            raise ValueError(f"Color must be a 6-digit hex color like '#3b82f6', got {v!r}")
+        return cleaned
+
+    @model_validator(mode="after")
+    def _normalize_schedule(self) -> "ScheduleCreate":
+        merged_days = list(self.days_of_week)
+        if self.day_of_week is not None:
+            merged_days.append(self.day_of_week)
+        if not merged_days:
+            raise ValueError("At least one day_of_week (0=Monday .. 6=Sunday) is required.")
+        for d in merged_days:
+            if not isinstance(d, int) or not (0 <= d <= 6):
+                raise ValueError(f"Invalid day_of_week {d!r}; must be 0 (Mon) through 6 (Sun).")
+        self.days_of_week = sorted(set(merged_days))
+        self.day_of_week = self.days_of_week[0]
+
+        if self.start_time == self.end_time:
+            raise ValueError("start_time and end_time cannot be identical.")
+
+        if self.is_break:
+            self.list_ids = []
+            self.list_id = None
+            if self.color == "#3b82f6":
+                self.color = "#10b981"
+        else:
+            merged_lists: list[int] = []
+            if self.list_id is not None:
+                merged_lists.append(self.list_id)
+            for lid in self.list_ids:
+                if lid not in merged_lists:
+                    merged_lists.append(lid)
+            if not merged_lists:
+                raise ValueError("Non-break schedule requires at least one list_id / list_ids.")
+            for lid in merged_lists:
+                if lid <= 0:
+                    raise ValueError("list_id must be a positive integer.")
+            self.list_ids = merged_lists
+            self.list_id = merged_lists[0]
+
+        return self
+
+
+class ScheduleUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    task_name: Optional[str] = Field(default=None, min_length=1, max_length=120)
+    days_of_week: Optional[list[int]] = None
+    day_of_week: Optional[int] = Field(default=None, ge=0, le=6)
+    start_time: Optional[str] = None
+    end_time: Optional[str] = None
+    is_break: Optional[bool] = None
+    list_id: Optional[int] = None
+    list_ids: Optional[list[int]] = None
+    color: Optional[str] = None
+    enabled: Optional[bool] = None
+
+    @field_validator("task_name")
+    @classmethod
+    def _clean_task_name(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("Task name cannot be blank.")
+        return cleaned
+
+    @field_validator("start_time", "end_time")
+    @classmethod
+    def _validate_hhmm(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        if not _TIME_HHMM_RE.match(cleaned):
+            raise ValueError(f"Time must be in 24-hour HH:MM format, got {v!r}")
+        return cleaned
+
+    @field_validator("color")
+    @classmethod
+    def _validate_color(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = v.strip().lower()
+        if not _HEX_COLOR_RE.match(cleaned):
+            raise ValueError(f"Color must be a 6-digit hex color like '#3b82f6', got {v!r}")
+        return cleaned
+
+
+class Schedule(BaseModel):
+    id: int
+    task_name: str
+    days_of_week: list[int]
+    start_time: str
+    end_time: str
+    is_break: bool
+    list_id: Optional[int]
+    list_ids: list[int]
+    color: str = "#3b82f6"
+    enabled: bool
+    created_at: str
+
+
+class QuickBlockCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    task_name: str = Field(default="Quick Focus Block", min_length=1, max_length=120)
+    duration_minutes: Optional[float] = Field(default=None, gt=0)
+    duration_seconds: Optional[int] = Field(default=None, gt=0)
+    list_id: Optional[int] = None
+    list_ids: list[int] = Field(default_factory=list)
+
+    @field_validator("task_name")
+    @classmethod
+    def _clean_task(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("task_name cannot be blank.")
+        return cleaned
+
+    @model_validator(mode="after")
+    def _normalize_quick_block(self) -> "QuickBlockCreate":
+        if self.duration_seconds is None and self.duration_minutes is None:
+            raise ValueError("Provide either duration_minutes or duration_seconds.")
+        if self.duration_seconds is None and self.duration_minutes is not None:
+            self.duration_seconds = max(1, int(round(self.duration_minutes * 60)))
+
+        assert self.duration_seconds is not None
+        max_seconds = 7 * 24 * 3600
+        if not (1 <= self.duration_seconds <= max_seconds):
+            raise ValueError(f"duration_seconds must be between 1 and {max_seconds}.")
+
+        merged_lists: list[int] = []
+        if self.list_id is not None:
+            merged_lists.append(self.list_id)
+        for lid in self.list_ids:
+            if lid not in merged_lists:
+                merged_lists.append(lid)
+        if not merged_lists:
+            raise ValueError("Quick block requires at least one list_id / list_ids.")
+        for lid in merged_lists:
+            if lid <= 0:
+                raise ValueError("list_id must be a positive integer.")
+        self.list_ids = merged_lists
+        self.list_id = merged_lists[0]
+        return self
+
+
+class QuickBlockExtend(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    extra_minutes: Optional[float] = Field(default=None, gt=0)
+    extra_seconds: Optional[int] = Field(default=None, gt=0)
+
+    @model_validator(mode="after")
+    def _normalize_extension(self) -> "QuickBlockExtend":
+        if self.extra_seconds is None and self.extra_minutes is None:
+            raise ValueError("Provide either extra_minutes or extra_seconds.")
+        if self.extra_seconds is None and self.extra_minutes is not None:
+            self.extra_seconds = max(1, int(round(self.extra_minutes * 60)))
+        assert self.extra_seconds is not None
+        if self.extra_seconds <= 0 or self.extra_seconds > 7 * 24 * 3600:
+            raise ValueError("Extension must be between 1 second and 7 days.")
+        return self
+
+
+class QuickBlock(BaseModel):
+    id: int
+    task_name: str
+    list_id: Optional[int]
+    list_ids: list[int]
+    duration_seconds: int
+    started_at_utc: str
+    ends_at_utc: str
+    elapsed_seconds: float
+    remaining_seconds: float = 0.0
+    active: bool
+
+
+class AppSettings(BaseModel):
+    strict_mode: bool = True
+    autostart_enabled: bool = False
+    wallpaper_enabled: bool = True
+    wallpaper_theme: str = "midnight_slate"
+    wallpaper_custom_image: Optional[str] = None
+    alerts_enabled: bool = True
+
+
+class AppSettingsUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    strict_mode: Optional[bool] = None
+    autostart_enabled: Optional[bool] = None
+    wallpaper_enabled: Optional[bool] = None
+    wallpaper_theme: Optional[str] = None
+    wallpaper_custom_image: Optional[str] = None
+    alerts_enabled: Optional[bool] = None
+
+    @field_validator("wallpaper_theme")
+    @classmethod
+    def _check_theme(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = v.strip().lower()
+        if cleaned not in ALLOWED_WALLPAPER_THEMES:
+            raise ValueError(
+                f"wallpaper_theme must be one of {sorted(ALLOWED_WALLPAPER_THEMES)}"
+            )
+        return cleaned
+
+
+class NotificationTestRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["focus", "break"] = "focus"
+
+
+class BlockedEntry(BaseModel):
+    timestamp_utc: str
+    target_type: TargetType
+    target: str
+    reason: str
+    active_task: str
+
+
+class RunningAppInfo(BaseModel):
+    name: str
+    exe_path: str
+    pids: list[int]
+    is_protected: bool
+
+
+class ActiveRuleSummary(BaseModel):
+    source_type: Literal["schedule", "quick_block"]
+    source_id: int
+    task_name: str
+    list_id: int
+    list_name: str
+    mode: ListMode
+    target_type: TargetType
+    item_count: int
+    remaining_seconds: Optional[float] = None
+
+
+class LiveStatus(BaseModel):
+    strict_mode: bool = True
+    dev_mode: bool = False
+    is_locked: bool
+    locked_until_local: Optional[str] = None
+    blocking_active: bool
+    web_blocking_active: bool
+    app_blocking_active: bool
+    proxy_enabled: bool
+    proxy_address: str
+    current_tasks: list[str]
+    active_break: Optional[str] = None
+    remaining_seconds: Optional[float] = None
+    active_rules: list[ActiveRuleSummary]
+    active_quick_blocks: list[QuickBlock]
+    active_schedule_ids: list[int]
+    wallpaper_enabled: bool = True
+    autostart_enabled: bool = False
+    alerts_enabled: bool = True

@@ -1,0 +1,559 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Airlock Control Panel</title>
+  <link rel="icon" href="/favicon.ico" type="image/x-icon">
+  <link rel="stylesheet" href="/ui/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Left Sidebar Navigation -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-icon">&#128274;</div>
+        <div>
+          <h1>AIRLOCK</h1>
+          <span class="version-tag">v1.0 Exam Edition</span>
+        </div>
+      </div>
+
+      <nav class="nav-list" aria-label="Main Navigation">
+        <button type="button" class="nav-btn active" data-view="dashboard">
+          <span class="nav-ic">&#9201;</span>
+          <span>Dashboard &amp; Quick Lock</span>
+        </button>
+        <button type="button" class="nav-btn" data-view="schedule">
+          <span class="nav-ic">&#128197;</span>
+          <span>Weekly Schedule</span>
+        </button>
+        <button type="button" class="nav-btn" data-view="lists">
+          <span class="nav-ic">&#128737;</span>
+          <span>Blocklists &amp; Whitelists</span>
+        </button>
+        <button type="button" class="nav-btn" data-view="wallpaper">
+          <span class="nav-ic">&#128444;</span>
+          <span>Wallpaper &amp; Alerts</span>
+        </button>
+        <button type="button" class="nav-btn" data-view="settings">
+          <span class="nav-ic">&#9881;</span>
+          <span>Settings</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div id="sidebar-lock-card" class="mini-status-card">
+          <div class="mini-status-row">
+            <span id="sidebar-dot" class="status-dot dot-idle"></span>
+            <strong id="sidebar-state-label">Engine Idle</strong>
+          </div>
+          <div id="sidebar-task-label" class="mini-status-sub">No active focus block</div>
+          <div id="sidebar-timer-label" class="mini-status-timer mono">--:--</div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <div class="main-area">
+      <!-- Strict Lock Banner -->
+      <div id="lock-banner" class="banner banner-locked hidden">
+        <div class="banner-flex">
+          <div>
+            <span class="badge badge-locked">&#128274; STRICT MODE LOCKED</span>
+            <span id="lock-banner-text">Active blocks cannot be stopped, shortened, or weakened until expiration.</span>
+          </div>
+          <span id="lock-until-pill" class="pill pill-locked mono">Locked</span>
+        </div>
+      </div>
+
+      <!-- Unlocked / Dev Mode Banner -->
+      <div id="dev-banner" class="banner banner-dev hidden">
+        <div class="banner-flex">
+          <div>
+            <span class="badge badge-warn">STRICT MODE OFF</span>
+            <span>Blocks can be stopped or edited freely. Enable Strict Mode in Settings for exam-proof locking.</span>
+          </div>
+          <button id="btn-dev-override" class="btn btn-danger btn-xs" type="button">
+            Override Stop All
+          </button>
+        </div>
+      </div>
+
+      <!-- Toast Feedback Bar -->
+      <div id="alert-box" class="toast-bar hidden" role="alert"></div>
+
+      <!-- ============================================================ -->
+      <!-- VIEW 1: DASHBOARD & QUICK LOCK                               -->
+      <!-- ============================================================ -->
+      <section id="view-dashboard" class="view-section">
+        <div class="view-header">
+          <div>
+            <h2>Dashboard &amp; Quick Lock</h2>
+            <p class="muted">Monitor active focus locks, extend study timers, or launch an immediate session.</p>
+          </div>
+          <div class="status-badges">
+            <span id="pill-engine" class="pill pill-idle">Engine: IDLE</span>
+            <span id="pill-proxy" class="pill pill-idle">Proxy: OFF</span>
+            <span id="pill-strict" class="pill pill-active">&#128274; Strict Mode: ON</span>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <!-- Active Task & Countdown Card -->
+          <div class="card hero-card">
+            <div class="card-header">
+              <h3>Active Focus Session</h3>
+              <button id="btn-refresh-status" type="button" class="btn btn-secondary btn-xs">Refresh</button>
+            </div>
+            <div class="hero-timer-box">
+              <div id="stat-tasks" class="hero-task-title">No Active Focus Block</div>
+              <div id="stat-countdown" class="hero-countdown mono">--:--</div>
+              <div id="stat-break" class="hero-sub">Ready for your next study session</div>
+            </div>
+
+            <div class="kv-grid">
+              <div class="kv-item">
+                <span class="kv-label">System Proxy (2s Tamper Guard)</span>
+                <span id="stat-proxy" class="kv-value mono">OFF</span>
+              </div>
+              <div class="kv-item">
+                <span class="kv-label">Lock Release Time</span>
+                <span id="stat-locked-until" class="kv-value mono">Unlocked</span>
+              </div>
+            </div>
+
+            <h4 class="subhead">Enforced Rules &amp; Lock Extensions</h4>
+            <div id="active-rules-list" class="empty-note">No active blocking rules right now.</div>
+          </div>
+
+          <!-- One-Click Quick Timed Block -->
+          <div class="card">
+            <div class="card-header">
+              <h3>One-Click Quick Timed Block</h3>
+            </div>
+            <form id="form-quick-block">
+              <div class="field">
+                <label for="qb-task">Study / Focus Title</label>
+                <input id="qb-task" type="text" value="Exam Focus Session" required maxlength="120">
+              </div>
+
+              <div class="field">
+                <label>Attach Blocklists / Whitelists</label>
+                <div id="qb-lists-checkboxes" class="checkbox-box empty-note">
+                  Create a Website or App list in Blocklists &amp; Whitelists first.
+                </div>
+              </div>
+
+              <div class="field">
+                <label for="qb-minutes">Duration Presets &amp; Custom Minutes</label>
+                <div class="preset-row">
+                  <button type="button" class="btn btn-secondary btn-sm qb-preset" data-min="30">30m</button>
+                  <button type="button" class="btn btn-secondary btn-sm qb-preset active-preset" data-min="60">1h</button>
+                  <button type="button" class="btn btn-secondary btn-sm qb-preset" data-min="120">2h</button>
+                  <button type="button" class="btn btn-secondary btn-sm qb-preset" data-min="240">4h</button>
+                  <input id="qb-minutes" type="number" min="1" max="10080" step="1" value="60" required aria-label="Custom minutes">
+                  <span class="muted">min</span>
+                </div>
+              </div>
+
+              <button id="btn-start-qb" type="submit" class="btn btn-primary btn-block">
+                &#128274; Start Quick Focus Block
+              </button>
+            </form>
+          </div>
+        </div>
+
+        <!-- Live Blocked Activity Log -->
+        <div class="card">
+          <div class="card-header">
+            <h3>Recent Blocked Activity Log (Last 100)</h3>
+            <div class="btn-row">
+              <button id="btn-refresh-logs" type="button" class="btn btn-secondary btn-xs">Refresh</button>
+              <button id="btn-clear-logs" type="button" class="btn btn-secondary btn-xs">Clear Log</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Time</th>
+                  <th>Type</th>
+                  <th>Blocked Target</th>
+                  <th>Active Task</th>
+                  <th>Rule Reason</th>
+                </tr>
+              </thead>
+              <tbody id="blocked-logs-tbody">
+                <tr><td colspan="5" class="empty-cell">No blocked websites or apps recorded yet.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============================================================ -->
+      <!-- VIEW 2: VISUAL WEEKLY SCHEDULER (7-DAY CALENDAR GRID)        -->
+      <!-- ============================================================ -->
+      <section id="view-schedule" class="view-section hidden">
+        <div class="view-header">
+          <div>
+            <h2>Weekly Schedule</h2>
+            <p class="muted">Click any time slot on the 7-day grid to schedule Focus Blocks or Breaks. Active blocks update your desktop routine wallpaper automatically.</p>
+          </div>
+          <div class="btn-row">
+            <span class="legend-item"><span class="legend-dot" style="background:#3b82f6"></span>Focus Block</span>
+            <span class="legend-item"><span class="legend-dot" style="background:#10b981"></span>Break Time</span>
+            <button id="btn-open-add-schedule" type="button" class="btn btn-primary btn-sm">
+              + Add Block
+            </button>
+          </div>
+        </div>
+
+        <div class="calendar-card">
+          <!-- Sticky Day Headers -->
+          <div class="cal-header-row">
+            <div class="cal-gutter-head">24h</div>
+            <div class="cal-days-head" id="cal-days-header"></div>
+          </div>
+          <!-- Scrollable 00:00 - 24:00 Grid -->
+          <div class="cal-scroll" id="calendar-scroll">
+            <div class="cal-body">
+              <div class="cal-time-gutter" id="cal-time-gutter"></div>
+              <div class="cal-columns" id="cal-columns"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============================================================ -->
+      <!-- VIEW 3: BLOCKLISTS & WHITELISTS                              -->
+      <!-- ============================================================ -->
+      <section id="view-lists" class="view-section hidden">
+        <div class="view-header">
+          <div>
+            <h2>Blocklists &amp; Whitelists</h2>
+            <p class="muted">Configure Website domain rules and Windows application (.exe) policies.</p>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-header">
+              <h3 id="list-form-heading">Create Rule List</h3>
+            </div>
+            <form id="form-rule-list">
+              <input id="list-edit-id" type="hidden" value="">
+              <div id="list-lock-hint" class="inline-notice hidden">
+                &#128274; This list is actively enforced in Strict Mode. You may add extra items to a Blocklist, or remove allowed items from a Whitelist, but cannot weaken or delete it.
+              </div>
+              <div class="field">
+                <label for="list-name">List Name</label>
+                <input id="list-name" type="text" placeholder="e.g. Social Media &amp; Video or Study Portals" required maxlength="100">
+              </div>
+              <div class="grid-2-tight">
+                <div class="field">
+                  <label for="list-target">Target Type</label>
+                  <select id="list-target">
+                    <option value="website">Website Domains</option>
+                    <option value="app">Windows Apps (.exe)</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="list-mode">Enforcement Mode</label>
+                  <select id="list-mode">
+                    <option value="blocklist">Blocklist (Block listed)</option>
+                    <option value="whitelist">Whitelist (Allow ONLY listed)</option>
+                  </select>
+                </div>
+              </div>
+              <div class="field">
+                <div class="label-row">
+                  <label for="list-items" id="list-items-label">Domains (one per line, e.g. youtube.com)</label>
+                  <button id="btn-scan-apps" type="button" class="btn btn-secondary btn-xs">
+                    Scan Running Apps (.exe)
+                  </button>
+                </div>
+                <textarea id="list-items" rows="7" placeholder="youtube.com&#10;reddit.com&#10;instagram.com"></textarea>
+              </div>
+
+              <div id="running-apps-panel" class="picker-panel hidden">
+                <div class="picker-header">
+                  <strong>Click Running Apps to Add</strong>
+                  <button id="btn-close-apps" type="button" class="btn btn-secondary btn-xs">Close</button>
+                </div>
+                <div id="running-apps-list" class="picker-list">Scanning...</div>
+              </div>
+
+              <div class="btn-row">
+                <button id="btn-save-list" type="submit" class="btn btn-primary">Create List</button>
+                <button id="btn-cancel-edit-list" type="button" class="btn btn-secondary hidden">Cancel Edit</button>
+              </div>
+            </form>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3>Saved Lists</h3>
+            </div>
+            <div id="saved-lists-container" class="list-stack empty-note">No lists created yet.</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============================================================ -->
+      <!-- VIEW 4: WALLPAPER & ALERTS                                   -->
+      <!-- ============================================================ -->
+      <section id="view-wallpaper" class="view-section hidden">
+        <div class="view-header">
+          <div>
+            <h2>Dynamic Routine Wallpaper &amp; Pop-up Alerts</h2>
+            <p class="muted">Keep today's study schedule visible on the right side of your desktop without covering left-hand desktop icons.</p>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-header">
+              <h3>Desktop Routine Wallpaper</h3>
+            </div>
+
+            <div class="toggle-row">
+              <div>
+                <strong>Auto-Update Routine Wallpaper</strong>
+                <div class="muted-sm">Automatically refreshes on boot, schedule edits, block starts, and breaks.</div>
+              </div>
+              <input id="toggle-wallpaper-enabled" type="checkbox" class="switch-input" checked>
+            </div>
+
+            <div class="field" style="margin-top:14px">
+              <label for="select-wallpaper-theme">Background Theme</label>
+              <select id="select-wallpaper-theme">
+                <option value="midnight_slate">Midnight Slate (Default Dark)</option>
+                <option value="deep_obsidian">Deep Obsidian (Pure OLED Dark)</option>
+                <option value="nordic_indigo">Nordic Indigo</option>
+                <option value="emerald_focus">Emerald Focus</option>
+                <option value="custom_image">Custom Background Image</option>
+              </select>
+            </div>
+
+            <div class="field">
+              <label for="input-custom-wallpaper">Upload Custom Background Image (Optional)</label>
+              <input id="input-custom-wallpaper" type="file" accept="image/png,image/jpeg,image/webp">
+            </div>
+
+            <div class="btn-row" style="margin-top:14px">
+              <button id="btn-apply-wallpaper" type="button" class="btn btn-primary">
+                Preview &amp; Apply Wallpaper Now
+              </button>
+              <button id="btn-restore-wallpaper" type="button" class="btn btn-secondary">
+                Restore Original Wallpaper
+              </button>
+            </div>
+
+            <hr class="divider">
+
+            <div class="card-header" style="border:none;padding-bottom:0;margin-bottom:10px">
+              <h3>Floating Focus &amp; Break Pop-up Cards</h3>
+            </div>
+            <div class="toggle-row">
+              <div>
+                <strong>Enable Floating Desktop Alerts</strong>
+                <div class="muted-sm">Non-intrusive 6s bottom-right cards on block start, break start, 5-min heads-up, and closed apps.</div>
+              </div>
+              <input id="toggle-alerts-enabled" type="checkbox" class="switch-input" checked>
+            </div>
+            <div class="btn-row" style="margin-top:14px">
+              <button type="button" class="btn btn-secondary btn-sm btn-test-focus-popup">
+                Test Focus Pop-up
+              </button>
+              <button type="button" class="btn btn-secondary btn-sm btn-test-break-popup">
+                Test Break Pop-up
+              </button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3>Live Wallpaper Preview</h3>
+              <button id="btn-reload-wp-preview" type="button" class="btn btn-secondary btn-xs">Refresh Preview</button>
+            </div>
+            <div class="wp-preview-frame">
+              <img id="wallpaper-preview-img" alt="Airlock Dynamic Routine Wallpaper Preview" src="/api/wallpaper/preview">
+            </div>
+            <p class="muted-sm" style="margin-top:10px">
+              Left ~65% stays clean for desktop icons; right ~33% translucent glass card highlights your active block with a glowing border.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============================================================ -->
+      <!-- VIEW 5: SETTINGS                                             -->
+      <!-- ============================================================ -->
+      <section id="view-settings" class="view-section hidden">
+        <div class="view-header">
+          <div>
+            <h2>Settings &amp; Exam Safety</h2>
+            <p class="muted">Configure Strict Mode locking, Windows boot auto-start, pop-up alert tests, and emergency recovery.</p>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-header">
+              <h3>Enforcement &amp; Startup</h3>
+            </div>
+
+            <div class="toggle-row">
+              <div>
+                <strong>&#128274; Exam-Safe Strict Mode (No-Weaken Lock)</strong>
+                <div id="strict-lock-desc" class="muted-sm">
+                  Prevents stopping, deleting, or weakening active blocks and disables Tray Quit while a block is active. Cannot be turned off during an active block.
+                </div>
+              </div>
+              <input id="toggle-strict-mode" type="checkbox" class="switch-input" checked>
+            </div>
+
+            <hr class="divider">
+
+            <div class="toggle-row">
+              <div>
+                <strong>Start Airlock Automatically with Windows</strong>
+                <div class="muted-sm">
+                  Registers <code class="mono">Airlock.exe --minimized</code> in <code class="mono">HKCU\...\Run</code> to boot into the System Tray and update today's wallpaper immediately.
+                </div>
+              </div>
+              <input id="toggle-autostart" type="checkbox" class="switch-input">
+            </div>
+
+            <hr class="divider">
+
+            <div>
+              <strong>Pop-up Alert Verification</strong>
+              <p class="muted-sm">Trigger a sample bottom-right floating notification card right now:</p>
+              <div class="btn-row">
+                <button type="button" class="btn btn-secondary btn-sm btn-test-focus-popup">
+                  Test Focus Pop-up
+                </button>
+                <button type="button" class="btn btn-secondary btn-sm btn-test-break-popup">
+                  Test Break Pop-up
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3>System Diagnostics &amp; Recovery</h3>
+            </div>
+            <div id="settings-sysinfo" class="sysinfo-list">
+              Loading system diagnostics...
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <!-- ================================================================ -->
+  <!-- SCHEDULE CREATE / EDIT MODAL                                     -->
+  <!-- ================================================================ -->
+  <div id="schedule-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="sched-modal-title">Add Schedule Block</h3>
+        <button id="btn-close-sched-modal" type="button" class="btn btn-secondary btn-xs">&#10005;</button>
+      </div>
+
+      <form id="form-schedule">
+        <input id="sched-edit-id" type="hidden" value="">
+        <div id="sched-lock-notice" class="inline-notice hidden">
+          &#128274; This block is currently active in Strict Mode. You can extend its End Time or add extra Rule Lists, but cannot delete, disable, or shorten it.
+        </div>
+
+        <div class="field">
+          <label for="sched-task">Task / Study Title</label>
+          <input id="sched-task" type="text" placeholder="e.g. Physics Revision, Math Practice, or Lunch Break" required maxlength="120">
+        </div>
+
+        <div class="field">
+          <label>Block Mode</label>
+          <div class="mode-toggle-group">
+            <button type="button" id="btn-mode-focus" class="mode-pill active" data-mode="focus">&#128274; Focus Block</button>
+            <button type="button" id="btn-mode-break" class="mode-pill" data-mode="break">&#9749; Break Time</button>
+          </div>
+          <input id="sched-is-break" type="hidden" value="false">
+        </div>
+
+        <div class="grid-2-tight">
+          <div class="field">
+            <label for="sched-start">Start Time (24h)</label>
+            <input id="sched-start" type="time" value="09:00" required>
+          </div>
+          <div class="field">
+            <label for="sched-end">End Time (wraps midnight if &lt; Start)</label>
+            <input id="sched-end" type="time" value="11:00" required>
+          </div>
+        </div>
+
+        <div class="field">
+          <div class="label-row">
+            <label>Repeat Days</label>
+            <div class="btn-row">
+              <button type="button" class="btn btn-secondary btn-xs sched-day-preset" data-preset="weekdays">Mon–Fri</button>
+              <button type="button" class="btn btn-secondary btn-xs sched-day-preset" data-preset="all">Every Day</button>
+            </div>
+          </div>
+          <div class="day-pills" id="sched-days">
+            <label><input type="checkbox" value="0" checked> Mon</label>
+            <label><input type="checkbox" value="1" checked> Tue</label>
+            <label><input type="checkbox" value="2" checked> Wed</label>
+            <label><input type="checkbox" value="3" checked> Thu</label>
+            <label><input type="checkbox" value="4" checked> Fri</label>
+            <label><input type="checkbox" value="5"> Sat</label>
+            <label><input type="checkbox" value="6"> Sun</label>
+          </div>
+        </div>
+
+        <div class="field" id="sched-lists-field">
+          <label>Attach Blocklists / Whitelists</label>
+          <div id="sched-lists-checkboxes" class="checkbox-box empty-note">
+            Create a Rule List in Blocklists &amp; Whitelists first.
+          </div>
+        </div>
+
+        <div class="field">
+          <label>Color Tag</label>
+          <div class="color-swatches" id="sched-color-swatches">
+            <button type="button" class="swatch selected" data-color="#3b82f6" style="background:#3b82f6" title="Royal Blue"></button>
+            <button type="button" class="swatch" data-color="#06b6d4" style="background:#06b6d4" title="Electric Cyan"></button>
+            <button type="button" class="swatch" data-color="#8b5cf6" style="background:#8b5cf6" title="Violet"></button>
+            <button type="button" class="swatch" data-color="#10b981" style="background:#10b981" title="Emerald"></button>
+            <button type="button" class="swatch" data-color="#f59e0b" style="background:#f59e0b" title="Amber"></button>
+            <button type="button" class="swatch" data-color="#f43f5e" style="background:#f43f5e" title="Coral Rose"></button>
+          </div>
+          <input id="sched-color" type="hidden" value="#3b82f6">
+        </div>
+
+        <div class="field">
+          <label class="cb-row">
+            <input id="sched-enabled" type="checkbox" checked>
+            <span>Schedule Enabled</span>
+          </label>
+        </div>
+
+        <div class="modal-footer">
+          <button id="btn-delete-sched" type="button" class="btn btn-danger hidden">Delete Block</button>
+          <div class="btn-row" style="margin-left:auto">
+            <button id="btn-cancel-sched" type="button" class="btn btn-secondary">Cancel</button>
+            <button id="btn-save-sched" type="submit" class="btn btn-primary">Save Schedule Block</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="/ui/app.js"></script>
+</body>
+</html>
