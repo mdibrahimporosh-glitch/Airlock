@@ -5,17 +5,19 @@ from __future__ import annotations
 import base64
 from contextlib import asynccontextmanager
 from pathlib import Path
+import re
 from typing import Any, AsyncIterator, Callable, Optional
 
 from fastapi import FastAPI, Query, Request, Response, status
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from airlock import config
 from airlock.core.app_blocker import AppBlocker
 from airlock.core.autostart import WindowsAutoStartManager, build_autostart_command
 from airlock.core.db import Database, EntityConflictError, EntityNotFoundError
+from airlock.core.domain_matcher import normalize_pattern
 from airlock.core.models import (
     AppSettings,
     AppSettingsUpdate,
@@ -34,6 +36,9 @@ from airlock.core.models import (
     ScheduleCreate,
     ScheduleUpdate,
     TargetType,
+    normalize_app_name,
+    resolve_lnk_bytes,
+    resolve_lnk_file,
 )
 from airlock.core.notifier import PopupNotifier
 from airlock.core.scheduler import LockViolationError, SchedulerEngine
@@ -46,6 +51,127 @@ APP_VERSION = "1.0.0"
 
 class CustomWallpaperUpload(BaseModel):
     data_url: str
+
+
+class DroppedFilePayload(BaseModel):
+    filename: str
+    content_base64: Optional[str] = None
+
+
+class ResolveDropRequest(BaseModel):
+    target_type: Optional[TargetType] = None
+    files: list[DroppedFilePayload] = Field(default_factory=list)
+    texts: list[str] = Field(default_factory=list)
+
+
+_URL_SHORTCUT_RE = re.compile(r"^URL\s*=\s*(.+)$", re.IGNORECASE | re.MULTILINE)
+
+
+def _resolve_dropped_payload(req: ResolveDropRequest) -> dict[str, Any]:
+    """Resolve dropped `.lnk` shortcuts, `.exe` files, `.url` bookmarks, URLs, and plain text."""
+    apps: list[str] = []
+    websites: list[str] = []
+    seen_apps: set[str] = set()
+    seen_webs: set[str] = set()
+
+    def _add_app(val: str) -> None:
+        if val and val not in seen_apps:
+            seen_apps.add(val)
+            apps.append(val)
+
+    def _add_web(val: str) -> None:
+        if val and val not in seen_webs:
+            seen_webs.add(val)
+            websites.append(val)
+
+    for f in req.files:
+        fname = (f.filename or "").strip()
+        lower = fname.lower()
+        raw_bytes = b""
+        if f.content_base64:
+            b64_txt = f.content_base64.strip()
+            if "," in b64_txt and b64_txt.startswith("data:"):
+                b64_txt = b64_txt.split(",", 1)[1]
+            try:
+                raw_bytes = base64.b64decode(b64_txt, validate=False)
+            except Exception:
+                raw_bytes = b""
+
+        if lower.endswith(".lnk"):
+            exe = resolve_lnk_bytes(raw_bytes, fallback_filename=fname)
+            if exe:
+                _add_app(exe)
+        elif lower.endswith(".exe"):
+            exe = normalize_app_name(fname)
+            if exe:
+                _add_app(exe)
+        elif lower.endswith(".url") and raw_bytes:
+            txt = raw_bytes.decode("utf-8", errors="ignore")
+            m = _URL_SHORTCUT_RE.search(txt)
+            if m:
+                dom = normalize_pattern(m.group(1).strip())
+                if dom:
+                    _add_web(dom)
+        elif raw_bytes and len(raw_bytes) < 65536:
+            # Plain text file dropped containing domains or .exe names
+            req.texts.append(raw_bytes.decode("utf-8", errors="ignore"))
+
+    for chunk in req.texts:
+        for line in re.split(r"[\r\n,;]+", chunk or ""):
+            token = line.strip().strip('"').strip("'")
+            if not token or token.startswith("#"):
+                continue
+            if token.lower().startswith("file:///"):
+                local_p = token[8:].replace("/", "\\")
+                token = local_p
+
+            if token.lower().endswith(".lnk"):
+                exe = resolve_lnk_file(token)
+                if not exe:
+                    stem = Path(token).stem.strip()
+                    exe = normalize_app_name(f"{stem}.exe")
+                if exe:
+                    _add_app(exe)
+                continue
+
+            if token.lower().endswith(".exe") or ("\\" in token and "." not in Path(token).name):
+                exe = normalize_app_name(token)
+                if exe:
+                    _add_app(exe)
+                continue
+
+            # Check if URL or valid domain pattern (requires a dot or scheme for unambiguous web match)
+            if "://" in token or "." in token:
+                dom = normalize_pattern(token)
+                if dom and ("." in dom or dom == "localhost"):
+                    _add_web(dom)
+                    continue
+
+            # Bare identifier fallback when target_type is explicitly APP (e.g., "discord" -> "discord.exe")
+            if req.target_type == TargetType.APP:
+                exe = normalize_app_name(token)
+                if exe:
+                    _add_app(exe)
+
+    if req.target_type == TargetType.APP:
+        chosen = apps
+        detected = TargetType.APP.value
+    elif req.target_type == TargetType.WEBSITE:
+        chosen = websites
+        detected = TargetType.WEBSITE.value
+    elif apps and not websites:
+        chosen = apps
+        detected = TargetType.APP.value
+    else:
+        chosen = websites if websites else apps
+        detected = TargetType.WEBSITE.value if websites else TargetType.APP.value
+
+    return {
+        "items": chosen,
+        "apps": apps,
+        "websites": websites,
+        "detected_target_type": detected,
+    }
 
 
 def create_app(
@@ -236,6 +362,7 @@ def create_app(
             "proxy_tamper_guard_interval_sec": config.PROXY_TAMPER_CHECK_INTERVAL_SEC,
             "autostart_command": build_autostart_command(),
             "screen_resolution": f"{res[0]}x{res[1]}",
+            "bundled_earth_available": config.resolve_bundled_custom_wallpaper() is not None,
             "safety_note": "Taskmgr.exe and regedit.exe remain protected and unblocked in v1.0 for exam-week PC safety.",
         }
 
@@ -284,6 +411,16 @@ def create_app(
     async def restore_original_wallpaper() -> dict[str, bool]:
         restored = runtime_wallpaper.restore_original_wallpaper()
         return {"restored": restored}
+
+    @app.post("/api/wallpaper/reset-earth", tags=["Wallpaper"])
+    async def reset_to_earth_wallpaper() -> AppSettings:
+        runtime_wallpaper.reset_to_bundled_earth()
+        return runtime_scheduler.update_settings(
+            AppSettingsUpdate(
+                wallpaper_theme="custom_image",
+                wallpaper_custom_image="",
+            )
+        )
 
     @app.post("/api/wallpaper/custom-image", tags=["Wallpaper"])
     async def upload_custom_wallpaper_bg(payload: CustomWallpaperUpload) -> AppSettings:
@@ -441,6 +578,10 @@ def create_app(
         return runtime_app_blocker.list_running_apps(
             include_protected=include_protected
         )
+
+    @app.post("/api/system/resolve-drop", tags=["System"])
+    async def resolve_dropped_items(payload: ResolveDropRequest) -> dict[str, Any]:
+        return _resolve_dropped_payload(payload)
 
     @app.get(
         "/api/logs/blocked",

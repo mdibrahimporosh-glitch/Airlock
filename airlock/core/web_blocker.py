@@ -170,26 +170,28 @@ def render_block_html(host: str, decision: RuleDecision) -> bytes:
     body {{
       margin: 0; padding: 0; min-height: 100vh;
       display: flex; align-items: center; justify-content: center;
-      background: #0f172a; color: #f8fafc;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #000000; color: #fafafa;
+      font-family: "Space Grotesk", "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
     }}
     .card {{
       max-width: 520px; width: 90%;
-      background: #1e293b; border: 1px solid #334155; border-radius: 12px;
-      padding: 32px; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+      background: #0E0E11; border: 1px solid #26262C;
+      clip-path: polygon(0 0, calc(100% - 18px) 0, 100% 18px, 100% 100%, 18px 100%, 0 calc(100% - 18px));
+      padding: 32px; box-shadow: 0 18px 42px rgba(0, 0, 0, 0.85);
     }}
     .badge {{
-      display: inline-block; padding: 4px 10px; border-radius: 999px;
-      background: rgba(239, 68, 68, 0.15); color: #f87171;
-      font-size: 12px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase;
+      display: inline-block; padding: 5px 12px;
+      background: rgba(255, 59, 92, 0.16); color: #FF3B5C; border: 1px solid rgba(255, 59, 92, 0.45);
+      clip-path: polygon(0 0, calc(100% - 6px) 0, 100% 6px, 100% 100%, 6px 100%, 0 calc(100% - 6px));
+      font-size: 11px; font-weight: 800; letter-spacing: 0.08em; text-transform: uppercase;
     }}
-    h1 {{ margin: 16px 0 8px; font-size: 24px; }}
-    .domain {{ color: #38bdf8; font-family: Consolas, monospace; word-break: break-all; }}
+    h1 {{ margin: 16px 0 8px; font-size: 26px; letter-spacing: 0.03em; text-transform: uppercase; }}
+    .domain {{ color: #D9FF00; font-family: Consolas, monospace; word-break: break-all; font-weight: 700; }}
     .meta {{
-      margin-top: 20px; padding-top: 16px; border-top: 1px solid #334155;
-      font-size: 14px; line-height: 1.7; color: #cbd5e1;
+      margin-top: 20px; padding-top: 16px; border-top: 1px solid #26262C;
+      font-size: 14px; line-height: 1.8; color: #A1A1AA;
     }}
-    .meta strong {{ color: #f8fafc; }}
+    .meta strong {{ color: #FAFAFA; text-transform: uppercase; font-size: 11.5px; letter-spacing: 0.06em; }}
   </style>
 </head>
 <body>

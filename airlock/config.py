@@ -90,6 +90,16 @@ ASSETS_DIR: Path = RESOURCE_DIR / "assets"
 ICON_ICO_PATH: Path = ASSETS_DIR / "airlock.ico"
 ICON_PNG_PATH: Path = ASSETS_DIR / "airlock.png"
 
+
+def resolve_bundled_custom_wallpaper(assets_dir: Path | None = None) -> Path | None:
+    """Locate the bundled custom Earth wallpaper (`assets/custom_wallpaper.*`) if present."""
+    base = assets_dir if assets_dir is not None else ASSETS_DIR
+    for ext in (".jpg", ".jpeg", ".png", ".webp"):
+        cand = base / f"custom_wallpaper{ext}"
+        if cand.exists():
+            return cand
+    return None
+
 # Persistent writable runtime paths (SQLite WAL DB, logs, wallpaper, backup, emergency bat)
 BASE_DIR: Path = resolve_runtime_base_dir()
 DATA_DIR: Path = BASE_DIR / "data"
@@ -109,7 +119,7 @@ WINDOW_DEFAULT_WIDTH: int = 1220
 WINDOW_DEFAULT_HEIGHT: int = 800
 WINDOW_MIN_WIDTH: int = 1050
 WINDOW_MIN_HEIGHT: int = 700
-WINDOW_BG_COLOR: str = "#0f172a"
+WINDOW_BG_COLOR: str = "#000000"
 SINGLE_INSTANCE_MUTEX_NAME: str = r"Local\AirlockDesktopSingleInstanceMutex_v1"
 
 # Engine intervals (seconds)

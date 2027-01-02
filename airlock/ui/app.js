@@ -10,17 +10,95 @@ const DAY_FULL = [
   "Saturday",
   "Sunday",
 ];
-const HOUR_HEIGHT = 48;
+const MONTH_SHORT = [
+  "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+  "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+const WEEKDAY_JS_SHORT = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+const HOUR_HEIGHT = 52; // Matches CSS --hour-height: 52px
+
+const DISTRACTION_PACKS = {
+  social: {
+    name: "Social Media Pack",
+    target_type: "website",
+    mode: "blocklist",
+    items: [
+      "instagram.com",
+      "tiktok.com",
+      "x.com",
+      "twitter.com",
+      "facebook.com",
+      "reddit.com",
+      "threads.net",
+      "snapchat.com",
+      "pinterest.com",
+    ],
+  },
+  youtube: {
+    name: "YouTube & Streaming Pack",
+    target_type: "website",
+    mode: "blocklist",
+    items: [
+      "youtube.com",
+      "youtu.be",
+      "twitch.tv",
+      "netflix.com",
+      "primevideo.com",
+      "disneyplus.com",
+    ],
+  },
+  gaming: {
+    name: "Gaming Launchers Pack",
+    target_type: "app",
+    mode: "blocklist",
+    items: [
+      "steam.exe",
+      "epicgameslauncher.exe",
+      "riotclientservices.exe",
+      "valorant.exe",
+      "javaw.exe",
+      "robloxplayerbeta.exe",
+      "battle.net.exe",
+      "discord.exe",
+    ],
+  },
+  news: {
+    name: "News & Entertainment Pack",
+    target_type: "website",
+    mode: "blocklist",
+    items: [
+      "reddit.com",
+      "9gag.com",
+      "buzzfeed.com",
+      "tmz.com",
+      "dailymail.co.uk",
+      "cnn.com",
+      "bbc.com",
+      "espn.com",
+    ],
+  },
+};
 
 const state = {
   activeView: "dashboard",
+  use24Hour: localStorage.getItem("airlock_use_24h") === "true" ? true : false, // Default 12H AM/PM!
   lists: [],
   schedules: [],
   settings: null,
   status: null,
+  runningApps: [],
   alertTimer: null,
   calendarScrolledOnce: false,
+  calInteraction: null,
+  lastSchedulesSig: "",
+  pendingStrictLockPayload: null,
+  opacityDebounceTimer: null,
 };
+
+// ------------------------------------------------------------------
+// Utility & Relatable 12-Hour AM/PM Time Helpers
+// ------------------------------------------------------------------
 
 function escapeHtml(value) {
   return String(value ?? "")
@@ -32,7 +110,6 @@ function escapeHtml(value) {
 }
 
 function getTodayPythonWeekday() {
-  // JS getDay(): 0=Sun..6=Sat -> Python weekday(): 0=Mon..6=Sun
   return (new Date().getDay() + 6) % 7;
 }
 
@@ -42,22 +119,82 @@ function hhmmToMinutes(hhmm) {
 }
 
 function minutesToHhmm(mins) {
-  const clamped = ((Math.round(mins) % 1440) + 1440) % 1440;
+  const rounded = Math.round(mins);
+  if (rounded >= 1440) return "23:59";
+  const clamped = ((rounded % 1440) + 1440) % 1440;
   const h = Math.floor(clamped / 60);
   const m = clamped % 60;
   return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
 }
 
+function snapMinutes15(mins) {
+  return Math.max(0, Math.min(1440, Math.round(mins / 15) * 15));
+}
+
+function formatHhmm12h(hhmm) {
+  const clean = String(hhmm || "00:00").trim();
+  if (clean === "24:00") return "12:00 AM";
+  const parts = clean.split(":");
+  const h24 = (Number(parts[0]) || 0) % 24;
+  const min = Number(parts[1]) || 0;
+  const ampm = h24 < 12 ? "AM" : "PM";
+  const h12 = h24 % 12 || 12;
+  return `${h12}:${String(min).padStart(2, "0")} ${ampm}`;
+}
+
+function formatTimeDisplay(hhmm, force12h = false) {
+  if (force12h || !state.use24Hour) {
+    return formatHhmm12h(hhmm);
+  }
+  return String(hhmm || "00:00");
+}
+
+function formatDateObj12h(dt, includeDateAlways = false) {
+  const h24 = dt.getHours();
+  const min = dt.getMinutes();
+  const timeStr = formatTimeDisplay(
+    `${String(h24).padStart(2, "0")}:${String(min).padStart(2, "0")}`
+  );
+  const now = new Date();
+  const sameDay =
+    dt.getFullYear() === now.getFullYear() &&
+    dt.getMonth() === now.getMonth() &&
+    dt.getDate() === now.getDate();
+
+  if (!includeDateAlways && sameDay) {
+    return `Today at ${timeStr}`;
+  }
+  const wd = WEEKDAY_JS_SHORT[dt.getDay()];
+  const mo = MONTH_SHORT[dt.getMonth()];
+  return `${wd}, ${mo} ${dt.getDate()} at ${timeStr}`;
+}
+
 function formatDuration(seconds) {
   if (seconds === null || seconds === undefined) return "--:--";
   const s = Math.max(0, Math.round(Number(seconds)));
-  const hrs = Math.floor(s / 3600);
+  const days = Math.floor(s / 86400);
+  const hrs = Math.floor((s % 86400) / 3600);
   const mins = Math.floor((s % 3600) / 60);
   const secs = s % 60;
   const pad = (n) => String(n).padStart(2, "0");
+  if (days > 0) {
+    return `${days}d ${pad(hrs)}:${pad(mins)}:${pad(secs)}`;
+  }
   return hrs > 0
-    ? `${hrs}:${pad(mins)}:${pad(secs)}`
+    ? `${pad(hrs)}:${pad(mins)}:${pad(secs)}`
     : `${pad(mins)}:${pad(secs)}`;
+}
+
+function formatMinutesBrief(totalMins) {
+  const m = Math.max(1, Math.round(totalMins));
+  const days = Math.floor(m / 1440);
+  const hrs = Math.floor((m % 1440) / 60);
+  const mins = m % 60;
+  const parts = [];
+  if (days > 0) parts.push(`${days}d`);
+  if (hrs > 0) parts.push(`${hrs}h`);
+  if (mins > 0 || parts.length === 0) parts.push(`${mins}m`);
+  return parts.join(" ");
 }
 
 function showAlert(message, isError = false) {
@@ -88,8 +225,239 @@ async function apiRequest(path, options = {}) {
 }
 
 // ------------------------------------------------------------------
-// Navigation
+// Subtle Interactive Halftone Dot-Matrix Canvas Background
 // ------------------------------------------------------------------
+
+function initHalftoneCanvas() {
+  const canvas = document.getElementById("halftone-canvas");
+  if (!canvas) return;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+
+  const SPACING = 22;
+  const INTERACT_RADIUS = 112;
+  let width = 0;
+  let height = 0;
+  let dpr = 1;
+  let dots = [];
+  let pointer = { x: -9999, y: -9999, active: false, energy: 0 };
+  let rafId = null;
+
+  function insideShieldMotif(nx, ny) {
+    // Minimalist geometric halftone shield motif centered slightly right of workspace
+    const dx = (nx - 0.58) / 0.24;
+    const dy = (ny - 0.48) / 0.34;
+    const dist = Math.hypot(dx, dy);
+    if (dist > 1.0) return 0;
+    const ring = Math.abs(dist - 0.72) < 0.09 ? 0.065 : 0;
+    const core = dist < 0.42 ? 0.045 * (1 - dist / 0.42) : 0;
+    return ring + core;
+  }
+
+  function rebuildGrid() {
+    dpr = Math.min(2, window.devicePixelRatio || 1);
+    width = window.innerWidth;
+    height = window.innerHeight;
+    canvas.width = Math.floor(width * dpr);
+    canvas.height = Math.floor(height * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    dots = [];
+    for (let y = SPACING / 2; y < height; y += SPACING) {
+      for (let x = SPACING / 2; x < width; x += SPACING) {
+        const motif = insideShieldMotif(x / Math.max(1, width), y / Math.max(1, height));
+        const seed = ((x * 37 + y * 17) % 100) / 100;
+        dots.push({
+          x,
+          y,
+          baseAlpha: 0.045 + motif,
+          baseR: motif > 0.03 ? 1.35 : 1.0,
+          isCyanSparkle: seed > 0.86,
+          phase: seed * Math.PI * 2,
+        });
+      }
+    }
+    drawFrame(performance.now());
+  }
+
+  function drawFrame(now) {
+    ctx.clearRect(0, 0, width, height);
+    const rSq = INTERACT_RADIUS * INTERACT_RADIUS;
+    const hasEnergy = pointer.energy > 0.01;
+
+    for (let i = 0; i < dots.length; i++) {
+      const d = dots[i];
+      let boost = 0;
+      if (hasEnergy) {
+        const dx = d.x - pointer.x;
+        const dy = d.y - pointer.y;
+        const distSq = dx * dx + dy * dy;
+        if (distSq < rSq) {
+          const t = 1 - Math.sqrt(distSq) / INTERACT_RADIUS;
+          const shimmer = 0.82 + 0.18 * Math.sin(now * 0.008 + d.phase);
+          boost = t * t * pointer.energy * shimmer;
+        }
+      }
+
+      if (boost > 0.025) {
+        const radius = d.baseR + boost * 1.45;
+        const alpha = Math.min(0.62, d.baseAlpha + boost * 0.48);
+        ctx.fillStyle = d.isCyanSparkle
+          ? `rgba(34, 211, 238, ${(alpha * 0.85).toFixed(3)})`
+          : `rgba(217, 255, 0, ${alpha.toFixed(3)})`;
+        ctx.beginPath();
+        ctx.arc(d.x, d.y, radius, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        ctx.fillStyle = `rgba(255, 255, 255, ${d.baseAlpha.toFixed(3)})`;
+        ctx.fillRect(d.x - d.baseR * 0.5, d.y - d.baseR * 0.5, d.baseR, d.baseR);
+      }
+    }
+
+    pointer.energy *= 0.93;
+    if (pointer.energy > 0.012) {
+      rafId = requestAnimationFrame(drawFrame);
+    } else {
+      pointer.energy = 0;
+      rafId = null;
+    }
+  }
+
+  window.addEventListener("resize", rebuildGrid);
+  window.addEventListener(
+    "mousemove",
+    (ev) => {
+      pointer.x = ev.clientX;
+      pointer.y = ev.clientY;
+      pointer.energy = 1.0;
+      if (!rafId) {
+        rafId = requestAnimationFrame(drawFrame);
+      }
+    },
+    { passive: true }
+  );
+
+  rebuildGrid();
+}
+
+// ------------------------------------------------------------------
+// 12-Hour AM/PM Select Widget Wiring
+// ------------------------------------------------------------------
+
+function init12hSelectControls(hourSelId, minSelId, ampmGroupId, onChangeCb) {
+  const hourSel = document.getElementById(hourSelId);
+  const minSel = document.getElementById(minSelId);
+  const ampmGroup = document.getElementById(ampmGroupId);
+  if (!hourSel || !minSel || !ampmGroup) return;
+
+  const hoursHtml = [];
+  for (let h = 1; h <= 12; h++) {
+    hoursHtml.push(`<option value="${h}">${h}</option>`);
+  }
+  hourSel.innerHTML = hoursHtml.join("");
+
+  const minsHtml = [];
+  for (let m = 0; m < 60; m += 5) {
+    const mm = String(m).padStart(2, "0");
+    minsHtml.push(`<option value="${mm}">${mm}</option>`);
+  }
+  minSel.innerHTML = minsHtml.join("");
+
+  hourSel.addEventListener("change", onChangeCb);
+  minSel.addEventListener("change", onChangeCb);
+  ampmGroup.querySelectorAll(".ampm-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      ampmGroup.querySelectorAll(".ampm-btn").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      onChangeCb();
+    });
+  });
+}
+
+function set12hControlFromHhmm(hourSelId, minSelId, ampmGroupId, hhmm) {
+  const hourSel = document.getElementById(hourSelId);
+  const minSel = document.getElementById(minSelId);
+  const ampmGroup = document.getElementById(ampmGroupId);
+  if (!hourSel || !minSel || !ampmGroup) return;
+
+  const [rawH, rawM] = String(hhmm || "09:00").split(":").map(Number);
+  const h24 = (rawH || 0) % 24;
+  const m = rawM || 0;
+  const ampm = h24 < 12 ? "AM" : "PM";
+  const h12 = h24 % 12 || 12;
+  const mmStr = String(m).padStart(2, "0");
+
+  if (!Array.from(minSel.options).some((opt) => opt.value === mmStr)) {
+    const customOpt = document.createElement("option");
+    customOpt.value = mmStr;
+    customOpt.textContent = mmStr;
+    minSel.appendChild(customOpt);
+  }
+
+  hourSel.value = String(h12);
+  minSel.value = mmStr;
+  ampmGroup.querySelectorAll(".ampm-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.ampm === ampm);
+  });
+}
+
+function readHhmmFrom12hControl(hourSelId, minSelId, ampmGroupId) {
+  const hourSel = document.getElementById(hourSelId);
+  const minSel = document.getElementById(minSelId);
+  const ampmGroup = document.getElementById(ampmGroupId);
+  const h12 = Number(hourSel?.value || 9);
+  const m = Number(minSel?.value || 0);
+  const activeBtn = ampmGroup?.querySelector(".ampm-btn.active");
+  const ampm = activeBtn ? activeBtn.dataset.ampm : "AM";
+
+  let h24 = h12 % 12;
+  if (ampm === "PM") h24 += 12;
+  return `${String(h24).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
+}
+
+function syncTimeFormatButtons() {
+  const labelFull = state.use24Hour ? "24H CLOCK" : "12H AM/PM";
+  const labelShort = state.use24Hour ? "24H" : "12H";
+  const tb = document.getElementById("btn-time-fmt-toolbar");
+  const gb = document.getElementById("btn-cal-gutter-toggle");
+  const sb = document.getElementById("btn-settings-time-fmt");
+  if (tb) tb.textContent = labelFull;
+  if (gb) gb.textContent = labelShort;
+  if (sb) sb.textContent = labelFull;
+}
+
+function toggleTimeFormat() {
+  state.use24Hour = !state.use24Hour;
+  localStorage.setItem("airlock_use_24h", state.use24Hour ? "true" : "false");
+  syncTimeFormatButtons();
+  renderCalendarTimeGutter();
+  renderWeeklyCalendar(true);
+  updateQuickBlockPreview();
+  updateSidebarClock();
+  if (state.status) renderStatus(state.status);
+}
+
+function updateSidebarClock() {
+  const el = document.getElementById("sidebar-clock-12h");
+  if (!el) return;
+  const now = new Date();
+  const hhmm = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
+  el.textContent = formatTimeDisplay(hhmm);
+}
+
+// ------------------------------------------------------------------
+// Navigation & Auto-Scroll to Current Time Line
+// ------------------------------------------------------------------
+
+function autoScrollCalendarToCurrentTime() {
+  const scroller = document.getElementById("calendar-scroll");
+  if (!scroller) return;
+  const now = new Date();
+  const nowHours = now.getHours() + now.getMinutes() / 60;
+  // Keep current time line comfortably visible (or show 7:00 AM view if very early night)
+  const anchorHour = nowHours < 5 ? Math.max(0, nowHours - 1) : Math.max(6.5, nowHours - 2.5);
+  scroller.scrollTop = Math.max(0, Math.round(anchorHour * HOUR_HEIGHT));
+}
 
 function switchView(viewName) {
   state.activeView = viewName;
@@ -101,13 +469,14 @@ function switchView(viewName) {
   });
 
   if (viewName === "schedule") {
-    renderWeeklyCalendar();
-    if (!state.calendarScrolledOnce) {
-      state.calendarScrolledOnce = true;
-      const scroller = document.getElementById("calendar-scroll");
-      const targetHour = Math.max(0, new Date().getHours() - 2);
-      scroller.scrollTop = targetHour * HOUR_HEIGHT;
-    }
+    renderCalendarTimeGutter();
+    renderWeeklyCalendar(true);
+    requestAnimationFrame(() => {
+      if (!state.calendarScrolledOnce) {
+        state.calendarScrolledOnce = true;
+        autoScrollCalendarToCurrentTime();
+      }
+    });
   } else if (viewName === "wallpaper") {
     reloadWallpaperPreview();
   } else if (viewName === "settings") {
@@ -116,7 +485,7 @@ function switchView(viewName) {
 }
 
 // ------------------------------------------------------------------
-// Status, Sidebar & Lock-Aware Rendering
+// Status, Hero Progress, Sidebar & Lock-Aware Rendering
 // ------------------------------------------------------------------
 
 function activeEnforcedListIds() {
@@ -129,8 +498,38 @@ function isScheduleLockedNow(sched) {
   return (state.status.active_schedule_ids || []).includes(sched.id);
 }
 
+function computeHeroProgress(status) {
+  if (!status || !status.blocking_active) {
+    return { pct: 0, label: status && status.active_break ? "BREAK ACTIVE" : "STANDBY" };
+  }
+  const qbs = status.active_quick_blocks || [];
+  if (qbs.length > 0) {
+    let totalDur = 0;
+    let totalRem = 0;
+    for (const qb of qbs) {
+      totalDur += Math.max(1, Number(qb.duration_seconds || 1));
+      totalRem += Math.max(0, Number(qb.remaining_seconds || 0));
+    }
+    const ratio = Math.max(0, Math.min(1, (totalDur - totalRem) / totalDur));
+    return { pct: Math.round(ratio * 100), label: "FOCUS LOCK PROGRESS" };
+  }
+  const activeIds = new Set(status.active_schedule_ids || []);
+  const activeSched = state.schedules.find((s) => activeIds.has(s.id) && !s.is_break);
+  if (activeSched && status.remaining_seconds != null) {
+    const sSec = hhmmToMinutes(activeSched.start_time) * 60;
+    const eSec = hhmmToMinutes(activeSched.end_time) * 60;
+    const durSec = sSec < eSec ? eSec - sSec : 86400 - sSec + eSec;
+    if (durSec > 0) {
+      const ratio = Math.max(0, Math.min(1, (durSec - status.remaining_seconds) / durSec));
+      return { pct: Math.round(ratio * 100), label: "SCHEDULE BLOCK PROGRESS" };
+    }
+  }
+  return { pct: 100, label: "ENFORCING POLICY" };
+}
+
 function renderStatus(status) {
   state.status = status;
+  updateSidebarClock();
 
   const isStrict = Boolean(status.strict_mode);
   const isLocked = Boolean(status.is_locked);
@@ -153,7 +552,7 @@ function renderStatus(status) {
 
   if (status.blocking_active) {
     dot.className = `status-dot ${isLocked ? "dot-locked" : "dot-active"}`;
-    sideState.textContent = isLocked ? "Strict Lock Active" : "Blocking Active";
+    sideState.textContent = isLocked ? "STRICT LOCKED" : "BLOCKING ACTIVE";
     sideTask.textContent =
       status.current_tasks && status.current_tasks.length > 0
         ? status.current_tasks.join(", ")
@@ -161,7 +560,7 @@ function renderStatus(status) {
     sideTimer.textContent = formatDuration(status.remaining_seconds);
   } else {
     dot.className = "status-dot dot-idle";
-    sideState.textContent = isStrict ? "Strict Ready" : "Engine Idle";
+    sideState.textContent = isStrict ? "STRICT READY" : "ENGINE IDLE";
     sideTask.textContent = status.active_break
       ? `Break: ${status.active_break}`
       : "No active focus block";
@@ -170,22 +569,34 @@ function renderStatus(status) {
 
   // Dashboard Header Pills
   const pillEngine = document.getElementById("pill-engine");
-  pillEngine.textContent = status.blocking_active ? "Engine: BLOCKING" : "Engine: IDLE";
+  pillEngine.textContent = status.blocking_active ? "ENGINE: BLOCKING" : "ENGINE: IDLE";
   pillEngine.className = `pill ${status.blocking_active ? "pill-active" : "pill-idle"}`;
 
   const pillProxy = document.getElementById("pill-proxy");
   pillProxy.textContent = status.proxy_enabled
-    ? `Proxy: ON (${status.proxy_address})`
-    : "Proxy: OFF";
+    ? `PROXY: ON (${status.proxy_address})`
+    : "PROXY: OFF";
   pillProxy.className = `pill ${status.proxy_enabled ? "pill-active" : "pill-idle"}`;
 
   const pillStrict = document.getElementById("pill-strict");
   pillStrict.innerHTML = isStrict
-    ? "&#128274; Strict Mode: ON"
-    : "Strict Mode: OFF";
+    ? "&#128274; STRICT MODE: ON"
+    : "STRICT MODE: OFF";
   pillStrict.className = `pill ${isLocked ? "pill-locked" : isStrict ? "pill-active" : "pill-idle"}`;
 
-  // Hero Countdown Card
+  // Hero Focus Card
+  const heroCard = document.getElementById("hero-focus-card");
+  heroCard.classList.toggle("is-blocking", Boolean(status.blocking_active && !isLocked));
+  heroCard.classList.toggle("is-strict-locked", isLocked);
+
+  document.getElementById("hero-state-kicker").textContent = isLocked
+    ? "STRICT LOCK ENGAGED"
+    : status.blocking_active
+    ? "ACTIVE FOCUS SESSION"
+    : status.active_break
+    ? "RECHARGE WINDOW"
+    : "SESSION TELEMETRY";
+
   document.getElementById("stat-tasks").textContent =
     status.current_tasks && status.current_tasks.length > 0
       ? status.current_tasks.join(" • ")
@@ -200,18 +611,30 @@ function renderStatus(status) {
   document.getElementById("stat-break").textContent = status.active_break
     ? `Scheduled Break Active: ${status.active_break}`
     : status.blocking_active
-    ? "Distracting websites and apps are actively blocked"
-    : "Start a Quick Lock or add blocks in Weekly Schedule";
+    ? status.locked_until_local
+      ? `Locked until ${status.locked_until_local} — distracting sites & apps intercepted`
+      : "Distracting websites and apps are actively intercepted"
+    : "Pick a Quick Lock duration chip or paint blocks in Weekly Schedule";
+
+  const prog = computeHeroProgress(status);
+  document.getElementById("hero-progress-fill").style.width = `${prog.pct}%`;
+  document.getElementById("hero-progress-label").textContent = prog.label;
+  document.getElementById("hero-progress-pct").textContent = `${prog.pct}%`;
+
+  const qbs = status.active_quick_blocks || [];
+  const heroExtBar = document.getElementById("hero-extend-bar");
+  heroExtBar.classList.toggle("hidden", qbs.length === 0);
 
   document.getElementById("stat-proxy").textContent = status.proxy_enabled
     ? `ON (${status.proxy_address})`
     : "OFF (Standby)";
 
-  document.getElementById("stat-locked-until").textContent = isLocked
-    ? status.locked_until_local || "Until Schedule Ends"
+  document.getElementById("stat-locked-until").textContent = status.blocking_active
+    ? status.locked_until_local
+      ? `Locked until ${status.locked_until_local}`
+      : "Until Schedule Ends"
     : "Unlocked";
 
-  // Settings Strict Mode toggle guard
   const strictToggle = document.getElementById("toggle-strict-mode");
   if (strictToggle) {
     strictToggle.checked = isStrict;
@@ -235,22 +658,27 @@ function renderActiveRulesAndQuickBlocks(status) {
   const cards = [];
 
   for (const qb of qbs) {
+    let endLabel = "";
+    try {
+      endLabel = ` • Until ${formatDateObj12h(new Date(qb.ends_at_utc)).replace(/^Today at /, "")}`;
+    } catch (_) {
+      endLabel = "";
+    }
     const stopBtn = status.strict_mode
-      ? `<button type="button" class="btn btn-secondary btn-xs" disabled title="Strict Mode active">&#128274; Locked</button>`
-      : `<button type="button" class="btn btn-danger btn-xs" onclick="stopQuickBlock(${qb.id})">Stop</button>`;
+      ? `<button type="button" class="btn btn-secondary btn-xs" disabled title="Strict Mode active">&#128274; LOCKED</button>`
+      : `<button type="button" class="btn btn-danger btn-xs" onclick="stopQuickBlock(${qb.id})">STOP</button>`;
 
     cards.push(`
-      <div class="item-card">
+      <div class="chamfer-box item-card">
         <div class="item-card-top">
           <div>
-            <span class="badge badge-website">Quick Lock</span>
+            <span class="badge badge-lime">QUICK LOCK</span>
             <strong>${escapeHtml(qb.task_name)}</strong>
-            <span class="mono" style="margin-left:6px;color:#38bdf8">${formatDuration(qb.remaining_seconds)}</span>
+            <span class="mono" style="margin-left:6px;color:#D9FF00">${formatDuration(qb.remaining_seconds)}${escapeHtml(endLabel)}</span>
           </div>
           <div class="btn-row">
-            <button type="button" class="btn btn-secondary btn-xs" onclick="extendQuickBlock(${qb.id}, 15)">+15m</button>
-            <button type="button" class="btn btn-secondary btn-xs" onclick="extendQuickBlock(${qb.id}, 30)">+30m</button>
-            <button type="button" class="btn btn-secondary btn-xs" onclick="extendQuickBlock(${qb.id}, 60)">+1h</button>
+            <button type="button" class="btn btn-secondary btn-xs mono" onclick="extendQuickBlock(${qb.id}, 15)">+15M</button>
+            <button type="button" class="btn btn-secondary btn-xs mono" onclick="extendQuickBlock(${qb.id}, 60)">+1H</button>
             ${stopBtn}
           </div>
         </div>
@@ -260,7 +688,7 @@ function renderActiveRulesAndQuickBlocks(status) {
 
   for (const r of rules) {
     cards.push(`
-      <div class="item-card">
+      <div class="chamfer-box item-card">
         <div class="item-card-top">
           <div>
             <span class="badge badge-${escapeHtml(r.target_type)}">${escapeHtml(r.target_type)}</span>
@@ -268,7 +696,7 @@ function renderActiveRulesAndQuickBlocks(status) {
             <strong>${escapeHtml(r.list_name)}</strong>
             <span class="empty-note">(${r.item_count} items)</span>
           </div>
-          <span class="mono">${formatDuration(r.remaining_seconds)}</span>
+          <span class="mono" style="color:#D9FF00">${formatDuration(r.remaining_seconds)}</span>
         </div>
         <div class="item-preview">Enforced by ${escapeHtml(r.task_name)} [${escapeHtml(r.source_type)}]</div>
       </div>
@@ -280,18 +708,142 @@ function renderActiveRulesAndQuickBlocks(status) {
 }
 
 // ------------------------------------------------------------------
-// Visual 7-Day Weekly Calendar Grid
+// Effortless Quick Lock ("How Long / How Many Days?")
 // ------------------------------------------------------------------
 
-function initCalendarSkeleton() {
+function getMinutesUntilMidnight() {
+  const now = new Date();
+  const midnight = new Date(now);
+  midnight.setHours(24, 0, 0, 0);
+  const diffMin = Math.ceil((midnight.getTime() - now.getTime()) / 60000);
+  return Math.max(5, diffMin);
+}
+
+function setQuickLockTotalMinutes(totalMins, source = "stepper") {
+  const clamped = Math.max(1, Math.min(30 * 1440, Math.round(totalMins)));
+  document.getElementById("qb-minutes").value = String(clamped);
+
+  const days = Math.floor(clamped / 1440);
+  const hours = Math.floor((clamped % 1440) / 60);
+  const mins = clamped % 60;
+
+  if (source !== "dhm_input") {
+    document.getElementById("qb-days").value = String(days);
+    document.getElementById("qb-hours").value = String(hours);
+    document.getElementById("qb-mins").value = String(mins);
+  }
+
+  if (source !== "until_picker") {
+    syncUntilPickerFromMinutes(clamped);
+  }
+
+  if (source !== "chip") {
+    document.querySelectorAll(".qb-preset").forEach((b) => {
+      const bMin = Number(b.dataset.min || 0);
+      b.classList.toggle("active-preset", bMin > 0 && bMin === clamped);
+    });
+  }
+
+  document.getElementById("qb-total-badge").textContent = formatMinutesBrief(clamped).toUpperCase();
+  updateQuickBlockPreview();
+}
+
+function syncUntilPickerFromMinutes(totalMins) {
+  const target = new Date(Date.now() + totalMins * 60000);
+  const yyyy = target.getFullYear();
+  const mm = String(target.getMonth() + 1).padStart(2, "0");
+  const dd = String(target.getDate()).padStart(2, "0");
+  const dateInput = document.getElementById("qb-until-date");
+  if (dateInput) {
+    dateInput.value = `${yyyy}-${mm}-${dd}`;
+  }
+  const snappedMin = Math.min(55, Math.round(target.getMinutes() / 5) * 5);
+  const hhmm = `${String(target.getHours()).padStart(2, "0")}:${String(snappedMin).padStart(2, "0")}`;
+  set12hControlFromHhmm("qb-until-hour", "qb-until-min", "qb-until-ampm-group", hhmm);
+}
+
+function syncMinutesFromUntilPicker() {
+  const dateVal = document.getElementById("qb-until-date").value;
+  if (!dateVal) return;
+  const hhmm = readHhmmFrom12hControl(
+    "qb-until-hour",
+    "qb-until-min",
+    "qb-until-ampm-group"
+  );
+  const [y, mo, d] = dateVal.split("-").map(Number);
+  const [h, mi] = hhmm.split(":").map(Number);
+  const target = new Date(y, (mo || 1) - 1, d || 1, h || 0, mi || 0, 0, 0);
+  let diffMins = Math.round((target.getTime() - Date.now()) / 60000);
+  if (diffMins < 1) {
+    diffMins = 5;
+  }
+  setQuickLockTotalMinutes(diffMins, "until_picker");
+}
+
+function readMinutesFromDhmInputs() {
+  const d = Math.max(0, Math.min(30, Number(document.getElementById("qb-days").value) || 0));
+  const h = Math.max(0, Math.min(23, Number(document.getElementById("qb-hours").value) || 0));
+  const m = Math.max(0, Math.min(59, Number(document.getElementById("qb-mins").value) || 0));
+  const total = Math.max(1, d * 1440 + h * 60 + m);
+  setQuickLockTotalMinutes(total, "dhm_input");
+}
+
+function updateQuickBlockPreview() {
+  const previewEl = document.getElementById("qb-live-preview");
+  if (!previewEl) return;
+
+  const totalMins = Math.max(1, Number(document.getElementById("qb-minutes").value) || 60);
+  const checkedIds = Array.from(
+    document.querySelectorAll('#qb-lists-checkboxes input[type="checkbox"]:checked')
+  ).map((cb) => Number(cb.value));
+
+  const selectedLists = state.lists.filter((rl) => checkedIds.includes(rl.id));
+  const targetDt = new Date(Date.now() + totalMins * 60000);
+  const releaseStr = formatDateObj12h(targetDt, true);
+  const briefDur = formatMinutesBrief(totalMins);
+
+  if (selectedLists.length === 0) {
+    previewEl.innerHTML = `Select a Blocklist/Whitelist above &mdash; unlocks <strong>${escapeHtml(releaseStr)}</strong> (${escapeHtml(briefDur)}).`;
+    return;
+  }
+
+  const hasWhitelist = selectedLists.some((l) => l.mode === "whitelist");
+  const verb = hasWhitelist ? "Enforces" : "Blocks";
+  const names = selectedLists.map((l) => l.name).join(" & ");
+  previewEl.innerHTML = `${verb} <strong>${escapeHtml(names)}</strong> until <strong>${escapeHtml(releaseStr)}</strong> <span class="mono">(${escapeHtml(briefDur)})</span>`;
+}
+
+async function executeQuickBlockLaunch(payload) {
+  try {
+    await apiRequest("/api/quick-blocks", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    showAlert(
+      `Engaged Focus Lock "${payload.task_name}" (${formatMinutesBrief(payload.duration_minutes)}).`
+    );
+    await refreshLiveState();
+  } catch (err) {
+    showAlert(err.message, true);
+  }
+}
+
+// ------------------------------------------------------------------
+// Interactive 7-Day Weekly Calendar Grid (12H AM/PM, Paint, Move, Resize, Drop)
+// ------------------------------------------------------------------
+
+function renderCalendarTimeGutter() {
   const gutter = document.getElementById("cal-time-gutter");
+  if (!gutter) return;
   const hoursHtml = [];
   for (let h = 0; h < 24; h++) {
+    const hhmm = `${String(h).padStart(2, "0")}:00`;
     hoursHtml.push(
-      `<div class="cal-hour-label mono">${String(h).padStart(2, "0")}:00</div>`
+      `<div class="cal-hour-label mono">${escapeHtml(formatTimeDisplay(hhmm))}</div>`
     );
   }
   gutter.innerHTML = hoursHtml.join("");
+  syncTimeFormatButtons();
 }
 
 function buildDaySegmentsForDay(dayIdx) {
@@ -299,33 +851,39 @@ function buildDaySegmentsForDay(dayIdx) {
   for (const sc of state.schedules) {
     const startMin = hhmmToMinutes(sc.start_time);
     const endMin = hhmmToMinutes(sc.end_time);
+    const fullRange = `${formatTimeDisplay(sc.start_time)} – ${formatTimeDisplay(sc.end_time)}`;
 
     if (startMin < endMin) {
       if (sc.days_of_week.includes(dayIdx)) {
         segments.push({
           schedule: sc,
+          dayIdx,
           startMin,
           endMin,
-          labelRange: `${sc.start_time} – ${sc.end_time}`,
+          isSpillover: false,
+          labelRange: fullRange,
         });
       }
     } else {
-      // Cross-midnight wrap-around (e.g. 23:00 -> 02:00)
       if (sc.days_of_week.includes(dayIdx)) {
         segments.push({
           schedule: sc,
+          dayIdx,
           startMin,
           endMin: 1440,
-          labelRange: `${sc.start_time} – ${sc.end_time}`,
+          isSpillover: false,
+          labelRange: fullRange,
         });
       }
       const prevDay = (dayIdx + 6) % 7;
       if (sc.days_of_week.includes(prevDay) && endMin > 0) {
         segments.push({
           schedule: sc,
+          dayIdx,
           startMin: 0,
           endMin,
-          labelRange: `00:00 – ${sc.end_time}`,
+          isSpillover: true,
+          labelRange: `${formatTimeDisplay("00:00")} – ${formatTimeDisplay(sc.end_time)}`,
         });
       }
     }
@@ -333,7 +891,6 @@ function buildDaySegmentsForDay(dayIdx) {
 
   segments.sort((a, b) => a.startMin - b.startMin || b.endMin - a.endMin);
 
-  // Simple overlap lane assignment for clean side-by-side rendering
   const lanesEnd = [];
   for (const seg of segments) {
     let placedLane = -1;
@@ -357,12 +914,59 @@ function buildDaySegmentsForDay(dayIdx) {
   return segments;
 }
 
-function renderWeeklyCalendar() {
+function computeSchedulesSignature() {
+  const lockedKey = state.status
+    ? `${state.status.is_locked}:${(state.status.active_schedule_ids || []).join(",")}`
+    : "";
+  return (
+    `${state.use24Hour}|${lockedKey}|` +
+    JSON.stringify(state.schedules)
+  );
+}
+
+function updateNowIndicatorInPlace() {
+  const line = document.querySelector("#cal-columns .now-indicator-line");
+  if (!line) return;
+  const now = new Date();
+  const nowMin = now.getHours() * 60 + now.getMinutes();
+  const nowTopPx = (nowMin / 60) * HOUR_HEIGHT;
+  line.style.top = `${nowTopPx}px`;
+  const tag = line.querySelector(".now-indicator-tag");
+  if (tag) {
+    const hhmm = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
+    tag.textContent = `NOW ${formatTimeDisplay(hhmm)}`;
+  }
+}
+
+function showCalTooltip(x, y, text) {
+  const tip = document.getElementById("cal-drag-tooltip");
+  if (!tip) return;
+  tip.textContent = text;
+  tip.style.left = `${Math.min(window.innerWidth - 230, x + 14)}px`;
+  tip.style.top = `${Math.max(12, y - 34)}px`;
+  tip.classList.remove("hidden");
+}
+
+function hideCalTooltip() {
+  const tip = document.getElementById("cal-drag-tooltip");
+  if (tip) tip.classList.add("hidden");
+}
+
+function renderWeeklyCalendar(force = false) {
+  if (state.calInteraction) return; // Never overwrite DOM mid-drag/paint!
+
+  const sig = computeSchedulesSignature();
+  if (!force && sig === state.lastSchedulesSig) {
+    updateNowIndicatorInPlace();
+    return;
+  }
+  state.lastSchedulesSig = sig;
+
   const todayIdx = getTodayPythonWeekday();
   const headerEl = document.getElementById("cal-days-header");
   headerEl.innerHTML = DAY_FULL.map((name, idx) => {
     const cls = idx === todayIdx ? "cal-day-header is-today" : "cal-day-header";
-    const suffix = idx === todayIdx ? " • Today" : "";
+    const suffix = idx === todayIdx ? " • TODAY" : "";
     return `<div class="${cls}">${escapeHtml(name.slice(0, 3))}${suffix}</div>`;
   }).join("");
 
@@ -370,6 +974,9 @@ function renderWeeklyCalendar() {
   const now = new Date();
   const nowMin = now.getHours() * 60 + now.getMinutes();
   const nowTopPx = (nowMin / 60) * HOUR_HEIGHT;
+  const nowClock = formatTimeDisplay(
+    `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`
+  );
 
   const colsHtml = [];
   for (let dayIdx = 0; dayIdx < 7; dayIdx++) {
@@ -381,32 +988,44 @@ function renderWeeklyCalendar() {
         const sc = seg.schedule;
         const topPx = (seg.startMin / 60) * HOUR_HEIGHT;
         const heightPx = Math.max(
-          22,
+          24,
           ((seg.endMin - seg.startMin) / 60) * HOUR_HEIGHT - 2
         );
         const widthPct = 96 / seg.totalLanes;
         const leftPct = 2 + seg.lane * widthPct;
-        const color = sc.color || (sc.is_break ? "#10b981" : "#3b82f6");
-        const lockedIcon = isScheduleLockedNow(sc) ? "&#128274; " : "";
+        const rawColor = sc.color || (sc.is_break ? "#34d399" : "#d9ff00");
+        const isLightAccent =
+          rawColor.toLowerCase() === "#d9ff00" ||
+          rawColor.toLowerCase() === "#22d3ee" ||
+          rawColor.toLowerCase() === "#34d399";
+        const bgTint = isLightAccent ? "#181C12" : `${rawColor}33`;
+        const locked = isScheduleLockedNow(sc);
+        const lockedIcon = locked ? "&#128274; " : "";
         const breakIcon = sc.is_break ? "&#9749; " : "";
         const disabledCls = sc.enabled ? "" : "is-disabled";
+        const resizeHandle = !seg.isSpillover
+          ? `<div class="cal-event-resize" data-resize-id="${sc.id}" title="Drag bottom edge to resize end time"></div>`
+          : "";
 
         return `
           <div
             class="cal-event ${disabledCls}"
             data-sched-id="${sc.id}"
-            style="top:${topPx}px;height:${heightPx}px;left:${leftPct}%;width:${widthPct - 1}%;background:${escapeHtml(color)}cc;border-left-color:${escapeHtml(color)};"
+            data-day-idx="${dayIdx}"
+            data-spillover="${seg.isSpillover ? "1" : "0"}"
+            style="top:${topPx}px;height:${heightPx}px;left:${leftPct}%;width:${widthPct - 1}%;background:${escapeHtml(bgTint)};border-left-color:${escapeHtml(rawColor)};box-shadow:inset 0 0 0 1px ${escapeHtml(rawColor)}55;"
             title="${escapeHtml(sc.task_name)} (${escapeHtml(seg.labelRange)})"
           >
-            <div class="cal-event-title">${lockedIcon}${breakIcon}${escapeHtml(sc.task_name)}</div>
+            <div class="cal-event-title" style="color:${isLightAccent ? escapeHtml(rawColor) : "#FAFAFA"}">${lockedIcon}${breakIcon}${escapeHtml(sc.task_name)}</div>
             <div class="cal-event-time mono">${escapeHtml(seg.labelRange)}</div>
+            ${resizeHandle}
           </div>
         `;
       })
       .join("");
 
     const nowLineHtml = isToday
-      ? `<div class="now-indicator-line" style="top:${nowTopPx}px"></div>`
+      ? `<div class="now-indicator-line" style="top:${nowTopPx}px"><span class="now-indicator-tag mono">NOW ${escapeHtml(nowClock)}</span></div>`
       : "";
 
     colsHtml.push(`
@@ -418,34 +1037,392 @@ function renderWeeklyCalendar() {
   }
   colsEl.innerHTML = colsHtml.join("");
 
-  // Bind click handlers for events and empty slots
-  colsEl.querySelectorAll(".cal-event").forEach((el) => {
-    el.addEventListener("click", (ev) => {
+  bindCalendarColumnInteractions(colsEl);
+}
+
+function getColumnMinuteAtClientY(colEl, clientY) {
+  const rect = colEl.getBoundingClientRect();
+  const relY = Math.max(0, Math.min(rect.height, clientY - rect.top));
+  return (relY / HOUR_HEIGHT) * 60;
+}
+
+function findDayColumnAtClientX(clientX) {
+  const cols = document.querySelectorAll("#cal-columns .cal-day-col");
+  for (const col of cols) {
+    const r = col.getBoundingClientRect();
+    if (clientX >= r.left && clientX <= r.right) {
+      return col;
+    }
+  }
+  return null;
+}
+
+function bindCalendarColumnInteractions(colsEl) {
+  // 1. Resize bottom edge OR Drag existing schedule block OR Click to edit
+  colsEl.querySelectorAll(".cal-event").forEach((eventEl) => {
+    eventEl.addEventListener("mousedown", (ev) => {
+      if (ev.button !== 0) return;
       ev.stopPropagation();
-      const id = Number(el.dataset.schedId);
-      openScheduleModalForEdit(id);
+
+      const schedId = Number(eventEl.dataset.schedId);
+      const originDay = Number(eventEl.dataset.dayIdx);
+      const isSpillover = eventEl.dataset.spillover === "1";
+      const sc = state.schedules.find((s) => s.id === schedId);
+      if (!sc) return;
+
+      const isResize = Boolean(ev.target.closest(".cal-event-resize"));
+      const locked = isScheduleLockedNow(sc);
+
+      if (isSpillover) {
+        openScheduleModalForEdit(schedId);
+        return;
+      }
+
+      const origStart = hhmmToMinutes(sc.start_time);
+      const rawEnd = hhmmToMinutes(sc.end_time);
+      const origEnd = rawEnd > origStart ? rawEnd : 1440;
+      const duration = Math.max(15, origEnd - origStart);
+
+      state.calInteraction = {
+        mode: isResize ? "resize" : "move",
+        sched: sc,
+        locked,
+        originDay,
+        targetDay: originDay,
+        startClientX: ev.clientX,
+        startClientY: ev.clientY,
+        moved: false,
+        origStart,
+        origEnd,
+        newStart: origStart,
+        newEnd: origEnd,
+        duration,
+        el: eventEl,
+      };
     });
   });
 
+  // 2. Click-and-drag vertically on empty day column to paint a new Focus Block + Preset Chip Drop
   colsEl.querySelectorAll(".cal-day-col").forEach((col) => {
-    col.addEventListener("click", (ev) => {
-      const rect = col.getBoundingClientRect();
-      const clickY = ev.clientY - rect.top;
-      const startHour = Math.max(0, Math.min(23, Math.floor(clickY / HOUR_HEIGHT)));
-      const endHour = (startHour + 1) % 24;
+    col.addEventListener("mousedown", (ev) => {
+      if (ev.button !== 0 || ev.target.closest(".cal-event")) return;
       const day = Number(col.dataset.day);
-      openScheduleModalForCreate(
+      const anchorMin = snapMinutes15(getColumnMinuteAtClientY(col, ev.clientY));
+
+      const ghost = document.createElement("div");
+      ghost.className = "cal-paint-ghost mono";
+      col.appendChild(ghost);
+
+      state.calInteraction = {
+        mode: "paint",
+        col,
         day,
-        `${String(startHour).padStart(2, "0")}:00`,
-        endHour === 0 ? "23:59" : `${String(endHour).padStart(2, "0")}:00`
+        startClientY: ev.clientY,
+        moved: false,
+        anchorMin,
+        startMin: anchorMin,
+        endMin: Math.min(1440, anchorMin + 60),
+        ghost,
+      };
+    });
+
+    // Drag & Drop Preset Chips onto any day column
+    col.addEventListener("dragover", (ev) => {
+      if (!ev.dataTransfer.types.includes("application/x-airlock-preset")) return;
+      ev.preventDefault();
+      ev.dataTransfer.dropEffect = "copy";
+      col.classList.add("is-drop-target");
+      const startMin = Math.min(
+        1410,
+        snapMinutes15(getColumnMinuteAtClientY(col, ev.clientY))
       );
+      const startStr = formatTimeDisplay(minutesToHhmm(startMin));
+      const dayName = DAY_NAMES[Number(col.dataset.day)];
+      showCalTooltip(ev.clientX, ev.clientY, `DROP ON ${dayName.toUpperCase()} @ ${startStr}`);
+    });
+
+    col.addEventListener("dragleave", () => {
+      col.classList.remove("is-drop-target");
+      hideCalTooltip();
+    });
+
+    col.addEventListener("drop", async (ev) => {
+      col.classList.remove("is-drop-target");
+      hideCalTooltip();
+      const rawPreset = ev.dataTransfer.getData("application/x-airlock-preset");
+      if (!rawPreset) return;
+      ev.preventDefault();
+      try {
+        const preset = JSON.parse(rawPreset);
+        const day = Number(col.dataset.day);
+        const startMin = Math.min(
+          1410,
+          snapMinutes15(getColumnMinuteAtClientY(col, ev.clientY))
+        );
+        const endMin = Math.min(1439, startMin + Number(preset.duration || 60));
+        await handlePresetDropOnCalendar(
+          preset,
+          day,
+          minutesToHhmm(startMin),
+          minutesToHhmm(endMin)
+        );
+      } catch (err) {
+        showAlert(err.message, true);
+      }
     });
   });
 }
 
+async function handlePresetDropOnCalendar(preset, dayIdx, startTime, endTime) {
+  const isBreak = Boolean(preset.is_break);
+  if (!isBreak && state.lists.length === 0) {
+    // Open pre-filled modal so user knows to create/select a list
+    openScheduleModalForCreate(dayIdx, startTime, endTime, preset);
+    showAlert("Create a Blocklist first, or switch Block Mode to Break Time.", true);
+    return;
+  }
+
+  const defaultListIds = isBreak ? [] : [state.lists[0].id];
+  await apiRequest("/api/schedules", {
+    method: "POST",
+    body: JSON.stringify({
+      task_name: preset.title,
+      is_break: isBreak,
+      days_of_week: [dayIdx],
+      start_time: startTime,
+      end_time: endTime,
+      list_ids: defaultListIds,
+      color: preset.color || (isBreak ? "#34d399" : "#d9ff00"),
+      enabled: true,
+    }),
+  });
+  showAlert(
+    `Scheduled "${preset.title}" on ${DAY_NAMES[dayIdx]} (${formatTimeDisplay(startTime)} – ${formatTimeDisplay(endTime)}).`
+  );
+  await refreshAllStaticData();
+  await refreshLiveState();
+}
+
+function initGlobalCalendarPointerHandlers() {
+  window.addEventListener("mousemove", (ev) => {
+    const ia = state.calInteraction;
+    if (!ia) return;
+
+    if (ia.mode === "paint") {
+      if (Math.abs(ev.clientY - ia.startClientY) > 6) {
+        ia.moved = true;
+      }
+      const curMin = snapMinutes15(getColumnMinuteAtClientY(ia.col, ev.clientY));
+      ia.startMin = Math.min(ia.anchorMin, curMin);
+      ia.endMin = Math.max(ia.anchorMin, curMin);
+      if (ia.endMin - ia.startMin < 15) {
+        ia.endMin = Math.min(1440, ia.startMin + 30);
+      }
+
+      const topPx = (ia.startMin / 60) * HOUR_HEIGHT;
+      const hPx = Math.max(18, ((ia.endMin - ia.startMin) / 60) * HOUR_HEIGHT);
+      ia.ghost.style.top = `${topPx}px`;
+      ia.ghost.style.height = `${hPx}px`;
+
+      const sStr = formatTimeDisplay(minutesToHhmm(ia.startMin));
+      const eStr = formatTimeDisplay(minutesToHhmm(ia.endMin));
+      const durStr = formatMinutesBrief(ia.endMin - ia.startMin);
+      ia.ghost.textContent = `${sStr} – ${eStr}`;
+      showCalTooltip(ev.clientX, ev.clientY, `${DAY_NAMES[ia.day]} • ${sStr} – ${eStr} (${durStr})`);
+      return;
+    }
+
+    if (
+      Math.abs(ev.clientY - ia.startClientY) > 5 ||
+      Math.abs(ev.clientX - ia.startClientX) > 5
+    ) {
+      ia.moved = true;
+      ia.el.classList.add("is-dragging");
+    }
+    if (!ia.moved) return;
+
+    const deltaMin = snapMinutes15(((ev.clientY - ia.startClientY) / HOUR_HEIGHT) * 60 + 720) - 720;
+
+    if (ia.mode === "resize") {
+      const minAllowedEnd = ia.locked
+        ? Math.max(ia.origStart + 15, ia.origEnd)
+        : ia.origStart + 15;
+      ia.newEnd = Math.max(minAllowedEnd, Math.min(1439, ia.origEnd + deltaMin));
+      const hPx = Math.max(22, ((ia.newEnd - ia.origStart) / 60) * HOUR_HEIGHT - 2);
+      ia.el.style.height = `${hPx}px`;
+      const sStr = formatTimeDisplay(minutesToHhmm(ia.origStart));
+      const eStr = formatTimeDisplay(minutesToHhmm(ia.newEnd));
+      const timeEl = ia.el.querySelector(".cal-event-time");
+      if (timeEl) timeEl.textContent = `${sStr} – ${eStr}`;
+      showCalTooltip(
+        ev.clientX,
+        ev.clientY,
+        `RESIZE: ${sStr} – ${eStr} (${formatMinutesBrief(ia.newEnd - ia.origStart)})`
+      );
+    } else if (ia.mode === "move") {
+      if (ia.locked) {
+        showCalTooltip(ev.clientX, ev.clientY, "STRICT LOCKED — Click to extend End Time");
+        return;
+      }
+      ia.newStart = Math.max(0, Math.min(1439 - ia.duration, ia.origStart + deltaMin));
+      ia.newEnd = Math.min(1439, ia.newStart + ia.duration);
+
+      const hoveredCol = findDayColumnAtClientX(ev.clientX);
+      if (hoveredCol) {
+        ia.targetDay = Number(hoveredCol.dataset.day);
+        if (ia.el.parentElement !== hoveredCol) {
+          hoveredCol.appendChild(ia.el);
+        }
+      }
+
+      ia.el.style.top = `${(ia.newStart / 60) * HOUR_HEIGHT}px`;
+      const sStr = formatTimeDisplay(minutesToHhmm(ia.newStart));
+      const eStr = formatTimeDisplay(minutesToHhmm(ia.newEnd));
+      const timeEl = ia.el.querySelector(".cal-event-time");
+      if (timeEl) timeEl.textContent = `${sStr} – ${eStr}`;
+      showCalTooltip(
+        ev.clientX,
+        ev.clientY,
+        `${DAY_NAMES[ia.targetDay].toUpperCase()} • ${sStr} – ${eStr}`
+      );
+    }
+  });
+
+  window.addEventListener("mouseup", async () => {
+    const ia = state.calInteraction;
+    if (!ia) return;
+    state.calInteraction = null;
+    hideCalTooltip();
+
+    if (ia.mode === "paint") {
+      ia.ghost.remove();
+      if (!ia.moved) {
+        const startH = Math.min(23, Math.floor(ia.anchorMin / 60));
+        const sTime = `${String(startH).padStart(2, "0")}:00`;
+        const eTime = startH === 23 ? "23:59" : `${String(startH + 1).padStart(2, "0")}:00`;
+        openScheduleModalForCreate(ia.day, sTime, eTime);
+      } else {
+        openScheduleModalForCreate(
+          ia.day,
+          minutesToHhmm(ia.startMin),
+          minutesToHhmm(ia.endMin)
+        );
+      }
+      return;
+    }
+
+    ia.el.classList.remove("is-dragging");
+    if (!ia.moved) {
+      openScheduleModalForEdit(ia.sched.id);
+      return;
+    }
+
+    if (ia.mode === "move" && ia.locked) {
+      renderWeeklyCalendar(true);
+      showAlert("Active Focus Block cannot be moved while Strict Mode is locked.", true);
+      return;
+    }
+
+    const updatedDays = new Set(ia.sched.days_of_week);
+    if (ia.mode === "move" && ia.targetDay !== ia.originDay) {
+      updatedDays.delete(ia.originDay);
+      updatedDays.add(ia.targetDay);
+    }
+
+    const nextStart = minutesToHhmm(ia.newStart);
+    const nextEnd = minutesToHhmm(ia.newEnd);
+    if (
+      nextStart === ia.sched.start_time &&
+      nextEnd === ia.sched.end_time &&
+      ia.targetDay === ia.originDay
+    ) {
+      renderWeeklyCalendar(true);
+      return;
+    }
+
+    try {
+      await apiRequest(`/api/schedules/${ia.sched.id}`, {
+        method: "PUT",
+        body: JSON.stringify({
+          days_of_week: Array.from(updatedDays).sort(),
+          start_time: nextStart,
+          end_time: nextEnd,
+        }),
+      });
+      showAlert(
+        `Updated "${ia.sched.task_name}" to ${formatTimeDisplay(nextStart)} – ${formatTimeDisplay(nextEnd)}.`
+      );
+      await refreshAllStaticData();
+      await refreshLiveState();
+    } catch (err) {
+      showAlert(err.message, true);
+      renderWeeklyCalendar(true);
+    }
+  });
+}
+
+async function copyDayToWeek() {
+  const srcDay = Number(document.getElementById("copy-source-day").value);
+  const scope = document.getElementById("copy-target-scope").value;
+  const targetDays =
+    scope === "weekdays"
+      ? Array.from(new Set([0, 1, 2, 3, 4, srcDay])).sort()
+      : [0, 1, 2, 3, 4, 5, 6];
+
+  const matching = state.schedules.filter((s) => s.days_of_week.includes(srcDay));
+  if (matching.length === 0) {
+    showAlert(`No blocks scheduled on ${DAY_FULL[srcDay]} to copy yet.`, true);
+    return;
+  }
+
+  try {
+    for (const sc of matching) {
+      const mergedDays = Array.from(new Set([...sc.days_of_week, ...targetDays])).sort();
+      await apiRequest(`/api/schedules/${sc.id}`, {
+        method: "PUT",
+        body: JSON.stringify({ days_of_week: mergedDays }),
+      });
+    }
+    showAlert(
+      `Copied ${matching.length} block(s) from ${DAY_FULL[srcDay]} across ${scope === "weekdays" ? "Mon–Fri" : "all 7 days"}.`
+    );
+    await refreshAllStaticData();
+    await refreshLiveState();
+  } catch (err) {
+    showAlert(err.message, true);
+  }
+}
+
 // ------------------------------------------------------------------
-// Schedule Modal Controls
+// Schedule Modal Controls (with 12-Hour AM/PM Sync)
 // ------------------------------------------------------------------
+
+function syncScheduleModalHiddenTimesAndSummary() {
+  const startHhmm = readHhmmFrom12hControl(
+    "sched-start-hour",
+    "sched-start-min",
+    "sched-start-ampm"
+  );
+  const endHhmm = readHhmmFrom12hControl(
+    "sched-end-hour",
+    "sched-end-min",
+    "sched-end-ampm"
+  );
+  document.getElementById("sched-start").value = startHhmm;
+  document.getElementById("sched-end").value = endHhmm;
+
+  const sMin = hhmmToMinutes(startHhmm);
+  const eMin = hhmmToMinutes(endHhmm);
+  const durMin = sMin < eMin ? eMin - sMin : 1440 - sMin + eMin;
+  const wrapTag = sMin > eMin ? " • Overnight Wrap" : "";
+  const summaryEl = document.getElementById("sched-time-summary");
+  if (summaryEl) {
+    summaryEl.textContent =
+      sMin === eMin
+        ? "Start Time and End Time must differ"
+        : `${formatHhmm12h(startHhmm)} – ${formatHhmm12h(endHhmm)} (${formatMinutesBrief(durMin)})${wrapTag}`;
+  }
+}
 
 function setScheduleModalMode(isBreak) {
   document.getElementById("sched-is-break").value = isBreak ? "true" : "false";
@@ -455,7 +1432,7 @@ function setScheduleModalMode(isBreak) {
 }
 
 function setScheduleModalColor(hex) {
-  const clean = (hex || "#3b82f6").toLowerCase();
+  const clean = (hex || "#d9ff00").toLowerCase();
   document.getElementById("sched-color").value = clean;
   document.querySelectorAll("#sched-color-swatches .swatch").forEach((sw) => {
     sw.classList.toggle("selected", sw.dataset.color === clean);
@@ -465,21 +1442,25 @@ function setScheduleModalColor(hex) {
 function openScheduleModalForCreate(
   defaultDay = getTodayPythonWeekday(),
   startTime = "09:00",
-  endTime = "11:00"
+  endTime = "11:00",
+  preset = null
 ) {
   document.getElementById("sched-modal-title").textContent = "Add Schedule Block";
   document.getElementById("sched-edit-id").value = "";
-  document.getElementById("sched-task").value = "";
-  document.getElementById("sched-start").value = startTime;
-  document.getElementById("sched-end").value = endTime;
+  document.getElementById("sched-task").value = preset ? preset.title : "";
   document.getElementById("sched-enabled").checked = true;
   document.getElementById("sched-enabled").disabled = false;
   document.getElementById("btn-mode-break").disabled = false;
   document.getElementById("sched-lock-notice").classList.add("hidden");
   document.getElementById("btn-delete-sched").classList.add("hidden");
 
-  setScheduleModalMode(false);
-  setScheduleModalColor("#3b82f6");
+  const isBreak = preset ? Boolean(preset.is_break) : false;
+  setScheduleModalMode(isBreak);
+  setScheduleModalColor(preset ? preset.color : isBreak ? "#34d399" : "#d9ff00");
+
+  set12hControlFromHhmm("sched-start-hour", "sched-start-min", "sched-start-ampm", startTime);
+  set12hControlFromHhmm("sched-end-hour", "sched-end-min", "sched-end-ampm", endTime);
+  syncScheduleModalHiddenTimesAndSummary();
 
   document
     .querySelectorAll('#sched-days input[type="checkbox"]')
@@ -501,23 +1482,23 @@ function openScheduleModalForEdit(scheduleId) {
     : `Edit Schedule Block #${sc.id}`;
   document.getElementById("sched-edit-id").value = String(sc.id);
   document.getElementById("sched-task").value = sc.task_name;
-  document.getElementById("sched-start").value = sc.start_time;
-  document.getElementById("sched-end").value = sc.end_time;
   document.getElementById("sched-enabled").checked = sc.enabled;
   document.getElementById("sched-enabled").disabled = locked;
   document.getElementById("btn-mode-break").disabled = locked;
 
-  document
-    .getElementById("sched-lock-notice")
-    .classList.toggle("hidden", !locked);
+  document.getElementById("sched-lock-notice").classList.toggle("hidden", !locked);
 
   const delBtn = document.getElementById("btn-delete-sched");
   delBtn.classList.remove("hidden");
   delBtn.disabled = locked;
-  delBtn.innerHTML = locked ? "&#128274; Locked" : "Delete Block";
+  delBtn.innerHTML = locked ? "&#128274; LOCKED" : "DELETE BLOCK";
 
   setScheduleModalMode(sc.is_break);
-  setScheduleModalColor(sc.color || (sc.is_break ? "#10b981" : "#3b82f6"));
+  setScheduleModalColor(sc.color || (sc.is_break ? "#34d399" : "#d9ff00"));
+
+  set12hControlFromHhmm("sched-start-hour", "sched-start-min", "sched-start-ampm", sc.start_time);
+  set12hControlFromHhmm("sched-end-hour", "sched-end-min", "sched-end-ampm", sc.end_time);
+  syncScheduleModalHiddenTimesAndSummary();
 
   document
     .querySelectorAll('#sched-days input[type="checkbox"]')
@@ -534,8 +1515,130 @@ function closeScheduleModal() {
 }
 
 // ------------------------------------------------------------------
-// Lists, Logs, Wallpaper & Settings Rendering
+// Drag & Drop Lists, .lnk Resolution, Distraction Packs & Running Apps
 // ------------------------------------------------------------------
+
+function arrayBufferToBase64(buffer) {
+  const bytes = new Uint8Array(buffer);
+  let binary = "";
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+async function resolveDataTransferItems(dataTransfer, targetType = null) {
+  const filesPayload = [];
+  const textsPayload = [];
+
+  const appChip = dataTransfer.getData("application/x-airlock-app");
+  if (appChip) {
+    textsPayload.push(appChip);
+  }
+  const uriList = dataTransfer.getData("text/uri-list");
+  if (uriList) {
+    textsPayload.push(uriList);
+  }
+  const plainText = dataTransfer.getData("text/plain");
+  if (plainText) {
+    textsPayload.push(plainText);
+  }
+
+  const fileList = Array.from(dataTransfer.files || []);
+  for (const file of fileList) {
+    const lower = (file.name || "").toLowerCase();
+    // For .lnk, .url, and small text files we read raw bytes; for huge .exe binaries we only need filename!
+    if (
+      (lower.endsWith(".lnk") || lower.endsWith(".url") || lower.endsWith(".txt")) &&
+      file.size <= 5 * 1024 * 1024
+    ) {
+      const buf = await file.arrayBuffer();
+      filesPayload.push({
+        filename: file.name,
+        content_base64: arrayBufferToBase64(buf),
+      });
+    } else {
+      filesPayload.push({
+        filename: file.name,
+        content_base64: null,
+      });
+    }
+  }
+
+  return apiRequest("/api/system/resolve-drop", {
+    method: "POST",
+    body: JSON.stringify({
+      target_type: targetType,
+      files: filesPayload,
+      texts: textsPayload,
+    }),
+  });
+}
+
+function wireDropSurface(element, onDropCallback) {
+  let dragDepth = 0;
+  element.addEventListener("dragenter", (ev) => {
+    if (ev.dataTransfer.types.includes("application/x-airlock-preset")) return;
+    ev.preventDefault();
+    dragDepth++;
+    element.classList.add("is-drag-over");
+  });
+  element.addEventListener("dragover", (ev) => {
+    if (ev.dataTransfer.types.includes("application/x-airlock-preset")) return;
+    ev.preventDefault();
+    ev.dataTransfer.dropEffect = "copy";
+  });
+  element.addEventListener("dragleave", () => {
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) {
+      element.classList.remove("is-drag-over");
+    }
+  });
+  element.addEventListener("drop", async (ev) => {
+    if (ev.dataTransfer.types.includes("application/x-airlock-preset")) return;
+    ev.preventDefault();
+    dragDepth = 0;
+    element.classList.remove("is-drag-over");
+    await onDropCallback(ev);
+  });
+}
+
+async function deployDistractionPack(packKey) {
+  const pack = DISTRACTION_PACKS[packKey];
+  if (!pack) return;
+
+  try {
+    const existing = state.lists.find(
+      (rl) =>
+        rl.name.toLowerCase() === pack.name.toLowerCase() &&
+        rl.target_type === pack.target_type
+    );
+    if (existing) {
+      const merged = Array.from(new Set([...existing.items, ...pack.items]));
+      await apiRequest(`/api/lists/${existing.id}`, {
+        method: "PUT",
+        body: JSON.stringify({ items: merged }),
+      });
+      showAlert(`Updated "${existing.name}" (${merged.length} items).`);
+    } else {
+      await apiRequest("/api/lists", {
+        method: "POST",
+        body: JSON.stringify({
+          name: pack.name,
+          mode: pack.mode,
+          target_type: pack.target_type,
+          items: pack.items,
+        }),
+      });
+      showAlert(`Deployed "${pack.name}" (${pack.items.length} items ready to lock).`);
+    }
+    await refreshAllStaticData();
+    await refreshLiveState();
+  } catch (err) {
+    showAlert(err.message, true);
+  }
+}
 
 function renderListSelectors(forceSchedIds = null) {
   const qbBox = document.getElementById("qb-lists-checkboxes");
@@ -545,6 +1648,7 @@ function renderListSelectors(forceSchedIds = null) {
     [qbBox, null],
     [schedBox, forceSchedIds],
   ]) {
+    if (!box) continue;
     const prevChecked = forced
       ? new Set(forced)
       : new Set(
@@ -554,12 +1658,12 @@ function renderListSelectors(forceSchedIds = null) {
         );
 
     if (state.lists.length === 0) {
-      box.className = "checkbox-box empty-note";
-      box.textContent = "No rule lists available yet.";
+      box.className = "chamfer-box checkbox-box empty-note";
+      box.textContent = "No rule lists yet — deploy a 1-click Distraction Pack in Lists & Packs.";
       continue;
     }
 
-    box.className = "checkbox-box";
+    box.className = "chamfer-box checkbox-box";
     box.innerHTML = state.lists
       .map((rl, index) => {
         const checked =
@@ -578,13 +1682,18 @@ function renderListSelectors(forceSchedIds = null) {
       })
       .join("");
   }
+
+  qbBox.querySelectorAll('input[type="checkbox"]').forEach((cb) => {
+    cb.addEventListener("change", updateQuickBlockPreview);
+  });
+  updateQuickBlockPreview();
 }
 
 function renderSavedLists() {
   const container = document.getElementById("saved-lists-container");
   if (state.lists.length === 0) {
     container.className = "list-stack empty-note";
-    container.textContent = "No lists created yet.";
+    container.textContent = "No lists created yet. Click a Quick-Add Distraction Pack above!";
     return;
   }
 
@@ -596,16 +1705,26 @@ function renderSavedLists() {
     .map((rl) => {
       const isListLocked = isStrict && lockedIds.has(rl.id);
       const lockBadge = isListLocked
-        ? `<span class="badge badge-locked">&#128274; Active Lock</span>`
+        ? `<span class="badge badge-locked">&#128274; ACTIVE LOCK</span>`
         : "";
       const preview =
-        rl.items.length > 0 ? rl.items.join(", ") : "(Empty list)";
+        rl.items.length > 0 ? rl.items.join(", ") : "(Empty list — drop items here)";
       const delBtn = isListLocked
-        ? `<button type="button" class="btn btn-secondary btn-xs" disabled title="Active in Strict Mode">&#128274; Locked</button>`
-        : `<button type="button" class="btn btn-danger btn-xs" onclick="deleteList(${rl.id})">Delete</button>`;
+        ? `<button type="button" class="btn btn-secondary btn-xs" disabled title="Active in Strict Mode">&#128274; LOCKED</button>`
+        : `<button type="button" class="btn btn-danger btn-xs" onclick="deleteList(${rl.id})">DELETE</button>`;
+      const dropHint =
+        rl.target_type === "app"
+          ? "DROP .EXE OR .LNK SHORTCUT TO ADD"
+          : "DROP BROWSER URL OR DOMAIN TO ADD";
 
       return `
-        <div class="item-card">
+        <div class="chamfer-box item-card drop-target-list" data-list-id="${rl.id}">
+          <div class="drop-glow-overlay">
+            <div class="drop-glow-inner">
+              <strong>${dropHint}</strong>
+              <span>Adding directly to ${escapeHtml(rl.name)}</span>
+            </div>
+          </div>
           <div class="item-card-top">
             <div>
               ${lockBadge}
@@ -615,7 +1734,7 @@ function renderSavedLists() {
               <span class="empty-note">(${rl.items.length})</span>
             </div>
             <div class="btn-row">
-              <button type="button" class="btn btn-secondary btn-xs" onclick="beginEditList(${rl.id})">${isListLocked ? "Add Items" : "Edit"}</button>
+              <button type="button" class="btn btn-secondary btn-xs" onclick="beginEditList(${rl.id})">${isListLocked ? "ADD ITEMS" : "EDIT"}</button>
               ${delBtn}
             </div>
           </div>
@@ -624,7 +1743,94 @@ function renderSavedLists() {
       `;
     })
     .join("");
+
+  // Make every Saved List card a live Drag & Drop target!
+  container.querySelectorAll(".drop-target-list").forEach((cardEl) => {
+    const listId = Number(cardEl.dataset.listId);
+    const rl = state.lists.find((x) => x.id === listId);
+    if (!rl) return;
+
+    wireDropSurface(cardEl, async (ev) => {
+      try {
+        const resolved = await resolveDataTransferItems(
+          ev.dataTransfer,
+          rl.target_type
+        );
+        const incoming = resolved.items || [];
+        if (incoming.length === 0) {
+          showAlert(
+            rl.target_type === "app"
+              ? `Drop a .exe or .lnk shortcut onto "${rl.name}" (App list).`
+              : `Drop a website URL or domain onto "${rl.name}" (Website list).`,
+            true
+          );
+          return;
+        }
+        const merged = Array.from(new Set([...rl.items, ...incoming]));
+        await apiRequest(`/api/lists/${rl.id}`, {
+          method: "PUT",
+          body: JSON.stringify({ items: merged }),
+        });
+        showAlert(`Added ${incoming.join(", ")} to "${rl.name}".`);
+        await refreshAllStaticData();
+        await refreshLiveState();
+      } catch (err) {
+        showAlert(err.message, true);
+      }
+    });
+  });
 }
+
+function renderRunningAppsList() {
+  const listEl = document.getElementById("running-apps-list");
+  const query = (document.getElementById("running-apps-search")?.value || "")
+    .trim()
+    .toLowerCase();
+
+  const filtered = state.runningApps.filter(
+    (app) =>
+      !query ||
+      app.name.toLowerCase().includes(query) ||
+      (app.exe_path && app.exe_path.toLowerCase().includes(query))
+  );
+
+  if (filtered.length === 0) {
+    listEl.innerHTML = `<span class="empty-note">No matching running .exe apps.</span>`;
+    return;
+  }
+
+  listEl.innerHTML = filtered
+    .map(
+      (app) =>
+        `<button type="button" draggable="true" data-exe="${escapeHtml(app.name)}" class="btn btn-secondary btn-xs mono running-app-chip" title="${escapeHtml(app.exe_path)} — Click or drag onto any App list" onclick="appendAppToTextarea('${escapeHtml(app.name)}')">+ ${escapeHtml(app.name)}</button>`
+    )
+    .join("");
+
+  listEl.querySelectorAll(".running-app-chip").forEach((chip) => {
+    chip.addEventListener("dragstart", (ev) => {
+      ev.dataTransfer.setData("application/x-airlock-app", chip.dataset.exe);
+      ev.dataTransfer.setData("text/plain", chip.dataset.exe);
+      ev.dataTransfer.effectAllowed = "copy";
+    });
+  });
+}
+
+async function scanRunningApps() {
+  const panel = document.getElementById("running-apps-panel");
+  const listEl = document.getElementById("running-apps-list");
+  panel.classList.remove("hidden");
+  listEl.textContent = "Scanning running processes...";
+  try {
+    state.runningApps = await apiRequest("/api/system/running-apps");
+    renderRunningAppsList();
+  } catch (err) {
+    listEl.textContent = `Error: ${err.message}`;
+  }
+}
+
+// ------------------------------------------------------------------
+// Logs, Wallpaper Studio & Settings Rendering
+// ------------------------------------------------------------------
 
 function renderBlockedLogs(entries) {
   const tbody = document.getElementById("blocked-logs-tbody");
@@ -636,12 +1842,18 @@ function renderBlockedLogs(entries) {
 
   tbody.innerHTML = entries
     .map((e) => {
-      const localTime = new Date(e.timestamp_utc).toLocaleTimeString();
+      const dt = new Date(e.timestamp_utc);
+      const localTime = dt.toLocaleTimeString([], {
+        hour: "numeric",
+        minute: "2-digit",
+        second: "2-digit",
+        hour12: !state.use24Hour,
+      });
       return `
         <tr>
           <td class="mono">${escapeHtml(localTime)}</td>
           <td><span class="badge badge-${escapeHtml(e.target_type)}">${escapeHtml(e.target_type)}</span></td>
-          <td class="mono">${escapeHtml(e.target)}</td>
+          <td class="mono" style="color:#D9FF00">${escapeHtml(e.target)}</td>
           <td>${escapeHtml(e.active_task)}</td>
           <td>${escapeHtml(e.reason)}</td>
         </tr>
@@ -656,13 +1868,24 @@ function renderSettingsControls(settings) {
     settings.wallpaper_enabled
   );
   document.getElementById("select-wallpaper-theme").value =
-    settings.wallpaper_theme || "midnight_slate";
+    settings.wallpaper_theme || "custom_image";
   document.getElementById("toggle-alerts-enabled").checked = Boolean(
     settings.alerts_enabled
   );
   document.getElementById("toggle-autostart").checked = Boolean(
     settings.autostart_enabled
   );
+
+  const opacityPct = Math.round((Number(settings.wallpaper_glass_opacity ?? 0.78)) * 100);
+  const opSlider = document.getElementById("slider-wp-opacity");
+  const opLabel = document.getElementById("wp-opacity-val");
+  if (opSlider) opSlider.value = String(opacityPct);
+  if (opLabel) opLabel.textContent = `${opacityPct}%`;
+
+  const pos = settings.wallpaper_panel_position || "right_panel";
+  document.querySelectorAll("#wp-pos-group .pos-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.pos === pos);
+  });
 
   const strictToggle = document.getElementById("toggle-strict-mode");
   strictToggle.checked = Boolean(settings.strict_mode);
@@ -680,18 +1903,41 @@ function reloadWallpaperPreview() {
   }
 }
 
+async function uploadCustomWallpaperFile(file) {
+  if (!file || !file.type.startsWith("image/")) {
+    showAlert("Please drop or select a PNG, JPG, or WEBP image file.", true);
+    return;
+  }
+  const reader = new FileReader();
+  reader.onload = async () => {
+    try {
+      const updated = await apiRequest("/api/wallpaper/custom-image", {
+        method: "POST",
+        body: JSON.stringify({ data_url: String(reader.result) }),
+      });
+      renderSettingsControls(updated);
+      reloadWallpaperPreview();
+      showAlert("Loaded custom wallpaper background into routine composition.");
+    } catch (err) {
+      showAlert(err.message, true);
+    }
+  };
+  reader.readAsDataURL(file);
+}
+
 async function loadSystemDiagnostics() {
   const box = document.getElementById("settings-sysinfo");
   try {
     const info = await apiRequest("/api/system/info");
     box.innerHTML = `
       <div class="sysinfo-item"><strong>Version:</strong> Airlock v${escapeHtml(info.version)} (${info.is_frozen ? "Standalone .exe" : "Python Source"})</div>
-      <div class="sysinfo-item"><strong>Detected Display Resolution:</strong> <span class="mono">${escapeHtml(info.screen_resolution)}</span></div>
-      <div class="sysinfo-item"><strong>Local Proxy &amp; Tamper Guard:</strong> <span class="mono">${escapeHtml(info.proxy_address)}</span> (verified every ${escapeHtml(info.proxy_tamper_guard_interval_sec)}s)</div>
+      <div class="sysinfo-item"><strong>Physical Display DPI Resolution:</strong> <span class="mono" style="color:#D9FF00">${escapeHtml(info.screen_resolution)}</span></div>
+      <div class="sysinfo-item"><strong>Bundled Earth Space Asset:</strong> <span class="mono">${info.bundled_earth_available ? "READY (assets/custom_wallpaper.jpg)" : "Custom / Gradient"}</span></div>
+      <div class="sysinfo-item"><strong>Local Proxy &amp; Tamper Guard:</strong> <span class="mono">${escapeHtml(info.proxy_address)}</span> (enforced every ${escapeHtml(info.proxy_tamper_guard_interval_sec)}s)</div>
       <div class="sysinfo-item"><strong>Auto-Start Command:</strong> <span class="mono">${escapeHtml(info.autostart_command)}</span></div>
       <div class="sysinfo-item"><strong>SQLite WAL Database:</strong> <span class="mono">${escapeHtml(info.db_path)}</span></div>
       <div class="sysinfo-item"><strong>Emergency Proxy Reset Script:</strong> <span class="mono">${escapeHtml(info.restore_script_path)}</span></div>
-      <div class="sysinfo-item" style="color:#6ee7b7"><strong>Exam-Week Safety Boundary:</strong> ${escapeHtml(info.safety_note)}</div>
+      <div class="sysinfo-item" style="color:#34D399"><strong>Exam-Week Safety Boundary:</strong> ${escapeHtml(info.safety_note)}</div>
     `;
   } catch (err) {
     box.textContent = `Unable to load diagnostics: ${err.message}`;
@@ -699,8 +1945,10 @@ async function loadSystemDiagnostics() {
 }
 
 // ------------------------------------------------------------------
-// Data Polling & Actions
+// Data Polling & Global Window Actions
 // ------------------------------------------------------------------
+
+let lastSavedListsSig = "";
 
 async function refreshAllStaticData() {
   const [lists, schedules, settings] = await Promise.all([
@@ -711,10 +1959,11 @@ async function refreshAllStaticData() {
   state.lists = lists;
   state.schedules = schedules;
   renderSettingsControls(settings);
+  lastSavedListsSig = "";
   renderSavedLists();
   renderListSelectors();
   if (state.activeView === "schedule") {
-    renderWeeklyCalendar();
+    renderWeeklyCalendar(true);
   }
 }
 
@@ -726,9 +1975,16 @@ async function refreshLiveState() {
     ]);
     renderStatus(status);
     renderBlockedLogs(logs);
-    renderSavedLists();
+
+    // Only rebuild Saved Lists DOM if lock status or lists actually changed (preserves active drag-over!)
+    const listsSig = `${status.strict_mode}|${Array.from(activeEnforcedListIds()).join(",")}|${state.lists.length}`;
+    if (listsSig !== lastSavedListsSig) {
+      lastSavedListsSig = listsSig;
+      renderSavedLists();
+    }
+
     if (state.activeView === "schedule") {
-      renderWeeklyCalendar();
+      renderWeeklyCalendar(false);
     }
   } catch (err) {
     console.error("Live poll error:", err);
@@ -740,10 +1996,10 @@ function updateListTargetPlaceholders() {
   const label = document.getElementById("list-items-label");
   const textarea = document.getElementById("list-items");
   if (target === "app") {
-    label.textContent = "Executable Names (one .exe per line, e.g. discord.exe)";
+    label.textContent = "Executable Names (one .exe per line — or drop .lnk shortcuts)";
     textarea.placeholder = "discord.exe\nsteam.exe\nspotify.exe";
   } else {
-    label.textContent = "Domains (one per line, e.g. youtube.com)";
+    label.textContent = "Domains (one per line — or drop browser URLs)";
     textarea.placeholder = "youtube.com\nreddit.com\ninstagram.com";
   }
 }
@@ -769,7 +2025,7 @@ window.beginEditList = function beginEditList(listId) {
   document.getElementById("list-mode").disabled = isLocked;
   updateListTargetPlaceholders();
   document.getElementById("list-items").value = rl.items.join("\n");
-  document.getElementById("btn-save-list").textContent = `Save Changes`;
+  document.getElementById("btn-save-list").textContent = "SAVE CHANGES";
   document.getElementById("btn-cancel-edit-list").classList.remove("hidden");
 };
 
@@ -781,7 +2037,7 @@ function resetListForm() {
   document.getElementById("list-items").value = "";
   document.getElementById("list-target").disabled = false;
   document.getElementById("list-mode").disabled = false;
-  document.getElementById("btn-save-list").textContent = "Create List";
+  document.getElementById("btn-save-list").textContent = "CREATE LIST";
   document.getElementById("btn-cancel-edit-list").classList.add("hidden");
 }
 
@@ -802,7 +2058,7 @@ window.extendQuickBlock = async function extendQuickBlock(qbId, extraMinutes) {
       method: "POST",
       body: JSON.stringify({ extra_minutes: extraMinutes }),
     });
-    showAlert(`Extended Focus Lock by +${extraMinutes} minutes.`);
+    showAlert(`Extended Focus Lock by +${formatMinutesBrief(extraMinutes)}.`);
     await refreshLiveState();
   } catch (err) {
     showAlert(err.message, true);
@@ -831,31 +2087,10 @@ window.appendAppToTextarea = function appendAppToTextarea(exeName) {
     .map((s) => s.trim().toLowerCase())
     .filter(Boolean);
   if (!existing.includes(exeName.toLowerCase())) {
-    textarea.value = existing.concat([exeName]).join("\n");
+    textarea.value = existing.concat([exeName.toLowerCase()]).join("\n");
+    showAlert(`Added ${exeName.toLowerCase()} to editor.`);
   }
 };
-
-async function scanRunningApps() {
-  const panel = document.getElementById("running-apps-panel");
-  const listEl = document.getElementById("running-apps-list");
-  panel.classList.remove("hidden");
-  listEl.textContent = "Scanning running processes...";
-  try {
-    const apps = await apiRequest("/api/system/running-apps");
-    if (apps.length === 0) {
-      listEl.textContent = "No non-system running .exe apps found.";
-      return;
-    }
-    listEl.innerHTML = apps
-      .map(
-        (app) =>
-          `<button type="button" class="btn btn-secondary btn-xs mono" title="${escapeHtml(app.exe_path)}" onclick="appendAppToTextarea('${escapeHtml(app.name)}')">+ ${escapeHtml(app.name)}</button>`
-      )
-      .join("");
-  } catch (err) {
-    listEl.textContent = `Error: ${err.message}`;
-  }
-}
 
 async function patchSettings(partial, successMsg) {
   try {
@@ -888,32 +2123,120 @@ async function triggerTestPopup(kind) {
 }
 
 // ------------------------------------------------------------------
-// Event Wiring
+// Boot & Event Wiring
 // ------------------------------------------------------------------
 
 document.addEventListener("DOMContentLoaded", async () => {
-  initCalendarSkeleton();
+  initHalftoneCanvas();
+  initGlobalCalendarPointerHandlers();
 
-  // Sidebar navigation
+  // Initialize 12-Hour AM/PM Select Pickers
+  init12hSelectControls(
+    "sched-start-hour",
+    "sched-start-min",
+    "sched-start-ampm",
+    syncScheduleModalHiddenTimesAndSummary
+  );
+  init12hSelectControls(
+    "sched-end-hour",
+    "sched-end-min",
+    "sched-end-ampm",
+    syncScheduleModalHiddenTimesAndSummary
+  );
+  init12hSelectControls(
+    "qb-until-hour",
+    "qb-until-min",
+    "qb-until-ampm-group",
+    syncMinutesFromUntilPicker
+  );
+
+  renderCalendarTimeGutter();
+  updateSidebarClock();
+
+  // Default Copy Day source to Today
+  const copySrc = document.getElementById("copy-source-day");
+  if (copySrc) copySrc.value = String(getTodayPythonWeekday());
+
+  // Sidebar navigation & shortcuts
   document.querySelectorAll(".nav-btn").forEach((btn) => {
     btn.addEventListener("click", () => switchView(btn.dataset.view));
   });
+  document
+    .getElementById("btn-jump-lists")
+    .addEventListener("click", () => switchView("lists"));
 
-  // Quick Block duration presets
+  // Time Format Toggles (12H AM/PM <-> 24H)
+  document
+    .getElementById("btn-cal-gutter-toggle")
+    .addEventListener("click", toggleTimeFormat);
+  document
+    .getElementById("btn-time-fmt-toolbar")
+    .addEventListener("click", toggleTimeFormat);
+  document
+    .getElementById("btn-settings-time-fmt")
+    .addEventListener("click", toggleTimeFormat);
+
+  // Hero Instant +15m / +1h Extend Buttons
+  document.getElementById("btn-hero-ext-15").addEventListener("click", async () => {
+    const qbs = (state.status && state.status.active_quick_blocks) || [];
+    if (qbs.length > 0) await window.extendQuickBlock(qbs[0].id, 15);
+  });
+  document.getElementById("btn-hero-ext-60").addEventListener("click", async () => {
+    const qbs = (state.status && state.status.active_quick_blocks) || [];
+    if (qbs.length > 0) await window.extendQuickBlock(qbs[0].id, 60);
+  });
+
+  // Quick Lock Duration Chips, DHM Stepper & Until Date/Time Picker
   document.querySelectorAll(".qb-preset").forEach((btn) => {
     btn.addEventListener("click", () => {
-      document.querySelectorAll(".qb-preset").forEach((b) => b.classList.remove("active-preset"));
+      document
+        .querySelectorAll(".qb-preset")
+        .forEach((b) => b.classList.remove("active-preset"));
       btn.classList.add("active-preset");
-      document.getElementById("qb-minutes").value = btn.dataset.min;
+      const mins =
+        btn.dataset.chip === "midnight"
+          ? getMinutesUntilMidnight()
+          : Number(btn.dataset.min || 60);
+      setQuickLockTotalMinutes(mins, "chip");
     });
   });
 
+  document.querySelectorAll(".step-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const unit = btn.dataset.unit;
+      const delta = Number(btn.dataset.delta || 0);
+      const curTotal = Number(document.getElementById("qb-minutes").value) || 60;
+      const factor = unit === "days" ? 1440 : unit === "hours" ? 60 : 1;
+      setQuickLockTotalMinutes(Math.max(5, curTotal + delta * factor), "stepper");
+    });
+  });
+
+  ["qb-days", "qb-hours", "qb-mins"].forEach((id) => {
+    document.getElementById(id).addEventListener("input", readMinutesFromDhmInputs);
+  });
+
+  document
+    .getElementById("btn-toggle-until-picker")
+    .addEventListener("click", () => {
+      document.getElementById("qb-until-panel").classList.toggle("hidden");
+    });
+
+  document
+    .getElementById("qb-until-date")
+    .addEventListener("change", syncMinutesFromUntilPicker);
+
+  syncUntilPickerFromMinutes(60);
+
+  // Quick Lock Form Submit + Strict Mode > 6h Confirmation Modal
   document
     .getElementById("form-quick-block")
     .addEventListener("submit", async (ev) => {
       ev.preventDefault();
       const task_name = document.getElementById("qb-task").value.trim();
-      const duration_minutes = Number(document.getElementById("qb-minutes").value);
+      const duration_minutes = Math.max(
+        1,
+        Number(document.getElementById("qb-minutes").value) || 60
+      );
       const list_ids = Array.from(
         document.querySelectorAll(
           '#qb-lists-checkboxes input[type="checkbox"]:checked'
@@ -925,19 +2248,87 @@ document.addEventListener("DOMContentLoaded", async () => {
         return;
       }
 
-      try {
-        await apiRequest("/api/quick-blocks", {
-          method: "POST",
-          body: JSON.stringify({ task_name, duration_minutes, list_ids }),
-        });
-        showAlert(`Started Focus Lock "${task_name}" (${duration_minutes} min).`);
-        await refreshLiveState();
-      } catch (err) {
-        showAlert(err.message, true);
+      const payload = { task_name, duration_minutes, list_ids };
+      const isStrict = Boolean(state.status && state.status.strict_mode);
+
+      if (isStrict && duration_minutes > 360) {
+        // Trigger chamfered Strict Mode > 6h confirmation modal
+        state.pendingStrictLockPayload = payload;
+        const unlockDt = new Date(Date.now() + duration_minutes * 60000);
+        const listNames = state.lists
+          .filter((l) => list_ids.includes(l.id))
+          .map((l) => l.name)
+          .join(", ");
+        document.getElementById("strict-confirm-summary").innerHTML = `
+          <div>SESSION: <strong>${escapeHtml(task_name)}</strong></div>
+          <div>DURATION: <strong>${escapeHtml(formatMinutesBrief(duration_minutes))}</strong></div>
+          <div>UNLOCKS AT: <strong>${escapeHtml(formatDateObj12h(unlockDt, true))}</strong></div>
+          <div>POLICIES: ${escapeHtml(listNames)}</div>
+        `;
+        document.getElementById("strict-confirm-modal").classList.remove("hidden");
+        return;
+      }
+
+      await executeQuickBlockLaunch(payload);
+    });
+
+  document
+    .getElementById("btn-cancel-strict-confirm")
+    .addEventListener("click", () => {
+      state.pendingStrictLockPayload = null;
+      document.getElementById("strict-confirm-modal").classList.add("hidden");
+    });
+
+  document
+    .getElementById("btn-proceed-strict-confirm")
+    .addEventListener("click", async () => {
+      const payload = state.pendingStrictLockPayload;
+      state.pendingStrictLockPayload = null;
+      document.getElementById("strict-confirm-modal").classList.add("hidden");
+      if (payload) {
+        await executeQuickBlockLaunch(payload);
       }
     });
 
-  // Rule Lists Form
+  // Draggable Weekly Schedule Preset Chips & Copy Day to Week
+  document.querySelectorAll(".preset-chip").forEach((chip) => {
+    const buildPresetObj = () => ({
+      title: chip.dataset.presetTitle,
+      duration: Number(chip.dataset.presetDur || 60),
+      is_break: chip.dataset.presetBreak === "true",
+      color: chip.dataset.presetColor || "#d9ff00",
+    });
+
+    chip.addEventListener("dragstart", (ev) => {
+      const json = JSON.stringify(buildPresetObj());
+      ev.dataTransfer.setData("application/x-airlock-preset", json);
+      ev.dataTransfer.effectAllowed = "copy";
+    });
+
+    chip.addEventListener("click", () => {
+      const p = buildPresetObj();
+      const nowH = Math.min(22, Math.max(7, new Date().getHours() + 1));
+      const startMin = nowH * 60;
+      const endMin = Math.min(1439, startMin + p.duration);
+      openScheduleModalForCreate(
+        getTodayPythonWeekday(),
+        minutesToHhmm(startMin),
+        minutesToHhmm(endMin),
+        p
+      );
+    });
+  });
+
+  document
+    .getElementById("btn-copy-day-week")
+    .addEventListener("click", copyDayToWeek);
+
+  // Quick-Add Distraction Packs
+  document.querySelectorAll(".pack-card").forEach((card) => {
+    card.addEventListener("click", () => deployDistractionPack(card.dataset.pack));
+  });
+
+  // Rule List Editor Form + Drag & Drop Surface + Searchable Running Apps
   document
     .getElementById("list-target")
     .addEventListener("change", updateListTargetPlaceholders);
@@ -947,8 +2338,58 @@ document.addEventListener("DOMContentLoaded", async () => {
   document
     .getElementById("btn-scan-apps")
     .addEventListener("click", scanRunningApps);
+  document
+    .getElementById("running-apps-search")
+    .addEventListener("input", renderRunningAppsList);
   document.getElementById("btn-close-apps").addEventListener("click", () => {
     document.getElementById("running-apps-panel").classList.add("hidden");
+  });
+
+  wireDropSurface(document.getElementById("editor-drop-card"), async (ev) => {
+    try {
+      const targetSel = document.getElementById("list-target");
+      const textarea = document.getElementById("list-items");
+      const currentItems = textarea.value
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+
+      // If editor is unlocked and empty, auto-detect whether user dropped .lnk/.exe vs URLs!
+      const requestedType =
+        !targetSel.disabled && currentItems.length === 0 ? null : targetSel.value;
+
+      const resolved = await resolveDataTransferItems(
+        ev.dataTransfer,
+        requestedType
+      );
+      if (
+        !targetSel.disabled &&
+        currentItems.length === 0 &&
+        resolved.detected_target_type
+      ) {
+        targetSel.value = resolved.detected_target_type;
+        updateListTargetPlaceholders();
+      }
+
+      const incoming =
+        targetSel.value === "app"
+          ? resolved.apps || []
+          : resolved.websites || [];
+
+      if (incoming.length === 0) {
+        showAlert(
+          `No valid ${targetSel.value === "app" ? ".exe / .lnk shortcut" : "website domain / URL"} detected in drop.`,
+          true
+        );
+        return;
+      }
+
+      const merged = Array.from(new Set([...currentItems, ...incoming]));
+      textarea.value = merged.join("\n");
+      showAlert(`Resolved & added: ${incoming.join(", ")}`);
+    } catch (err) {
+      showAlert(err.message, true);
+    }
   });
 
   document
@@ -1000,13 +2441,13 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   document.getElementById("btn-mode-focus").addEventListener("click", () => {
     setScheduleModalMode(false);
-    if (document.getElementById("sched-color").value === "#10b981") {
-      setScheduleModalColor("#3b82f6");
+    if (document.getElementById("sched-color").value === "#34d399") {
+      setScheduleModalColor("#d9ff00");
     }
   });
   document.getElementById("btn-mode-break").addEventListener("click", () => {
     setScheduleModalMode(true);
-    setScheduleModalColor("#10b981");
+    setScheduleModalColor("#34d399");
   });
 
   document.querySelectorAll("#sched-color-swatches .swatch").forEach((sw) => {
@@ -1029,6 +2470,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     .getElementById("form-schedule")
     .addEventListener("submit", async (ev) => {
       ev.preventDefault();
+      syncScheduleModalHiddenTimesAndSummary();
       const editId = document.getElementById("sched-edit-id").value;
       const task_name = document.getElementById("sched-task").value.trim();
       const is_break =
@@ -1096,7 +2538,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       }
     });
 
-  // Wallpaper & Alerts Controls
+  // Wallpaper Studio & Alerts Controls
   document
     .getElementById("toggle-wallpaper-enabled")
     .addEventListener("change", (ev) =>
@@ -1111,31 +2553,66 @@ document.addEventListener("DOMContentLoaded", async () => {
     .addEventListener("change", (ev) =>
       patchSettings(
         { wallpaper_theme: ev.target.value },
-        `Wallpaper theme set to ${ev.target.value}.`
+        `Wallpaper background set to ${ev.target.value}.`
       )
     );
 
   document
-    .getElementById("input-custom-wallpaper")
-    .addEventListener("change", (ev) => {
-      const file = ev.target.files && ev.target.files[0];
-      if (!file) return;
-      const reader = new FileReader();
-      reader.onload = async () => {
-        try {
-          const updated = await apiRequest("/api/wallpaper/custom-image", {
-            method: "POST",
-            body: JSON.stringify({ data_url: String(reader.result) }),
-          });
-          renderSettingsControls(updated);
-          reloadWallpaperPreview();
-          showAlert("Uploaded custom wallpaper background and updated routine overlay.");
-        } catch (err) {
-          showAlert(err.message, true);
-        }
-      };
-      reader.readAsDataURL(file);
+    .getElementById("btn-reset-earth-wp")
+    .addEventListener("click", async () => {
+      try {
+        const updated = await apiRequest("/api/wallpaper/reset-earth", {
+          method: "POST",
+        });
+        renderSettingsControls(updated);
+        reloadWallpaperPreview();
+        showAlert("Restored bundled Earth Space background with routine overlay.");
+      } catch (err) {
+        showAlert(err.message, true);
+      }
     });
+
+  const wpDropzone = document.getElementById("wp-dropzone");
+  const wpFileInput = document.getElementById("input-custom-wallpaper");
+  wpDropzone.addEventListener("click", () => wpFileInput.click());
+  wpDropzone.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter" || ev.key === " ") {
+      ev.preventDefault();
+      wpFileInput.click();
+    }
+  });
+  wpFileInput.addEventListener("change", (ev) => {
+    const file = ev.target.files && ev.target.files[0];
+    if (file) uploadCustomWallpaperFile(file);
+  });
+  wireDropSurface(wpDropzone, async (ev) => {
+    const file = ev.dataTransfer.files && ev.dataTransfer.files[0];
+    if (file) await uploadCustomWallpaperFile(file);
+  });
+
+  document
+    .getElementById("slider-wp-opacity")
+    .addEventListener("input", (ev) => {
+      const pct = Number(ev.target.value);
+      document.getElementById("wp-opacity-val").textContent = `${pct}%`;
+      if (state.opacityDebounceTimer) clearTimeout(state.opacityDebounceTimer);
+      state.opacityDebounceTimer = setTimeout(() => {
+        patchSettings({ wallpaper_glass_opacity: Number((pct / 100).toFixed(2)) });
+      }, 220);
+    });
+
+  document.querySelectorAll("#wp-pos-group .pos-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const pos = btn.dataset.pos;
+      document
+        .querySelectorAll("#wp-pos-group .pos-btn")
+        .forEach((b) => b.classList.toggle("active", b.dataset.pos === pos));
+      patchSettings(
+        { wallpaper_panel_position: pos },
+        `Routine overlay anchored to ${pos === "top_right" ? "Top-Right Compact" : "Right Panel"}.`
+      );
+    });
+  });
 
   document
     .getElementById("btn-apply-wallpaper")
@@ -1144,7 +2621,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         const res = await apiRequest("/api/wallpaper/apply", { method: "POST" });
         reloadWallpaperPreview();
         showAlert(
-          `Applied routine wallpaper (${res.resolution[0]}x${res.resolution[1]}).`
+          `Applied routine wallpaper to desktop (${res.resolution[0]}x${res.resolution[1]}).`
         );
       } catch (err) {
         showAlert(err.message, true);
@@ -1160,7 +2637,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         });
         showAlert(
           res.restored
-            ? "Restored original Windows desktop wallpaper."
+            ? "Restored original pre-Airlock Windows desktop wallpaper."
             : "No previous original wallpaper backup recorded yet."
         );
       } catch (err) {

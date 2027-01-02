@@ -19,6 +19,7 @@ from typing import Optional
 from PIL import Image, ImageDraw, ImageFont
 
 from airlock import config
+from airlock.core.models import format_hhmm_12h
 
 logger = logging.getLogger("airlock.notifier")
 
@@ -81,12 +82,12 @@ def render_notification_card_image(
     width: int = 392,
     height: int = 116,
 ) -> Image.Image:
-    """Render an anti-aliased RGBA dark glass floating notification card."""
+    """Render an anti-aliased RGBA Higgsfield-style chamfered dark floating notification card."""
     accents: dict[str, tuple[int, int, int]] = {
-        "focus": (56, 189, 248),        # Cyan #38bdf8
-        "break": (16, 185, 129),        # Emerald #10b981
-        "headsup": (245, 158, 11),      # Amber #f59e0b
-        "blocked_app": (244, 63, 94),   # Coral Rose #f43f5e
+        "focus": (217, 255, 0),         # Neon Acid-Lime #D9FF00
+        "break": (34, 211, 238),        # Electric Cyan #22D3EE
+        "headsup": (255, 176, 32),      # Amber #FFB020
+        "blocked_app": (255, 59, 92),   # Crimson #FF3B5C
     }
     accent = accents.get(payload.kind, accents["focus"])
 
@@ -95,47 +96,60 @@ def render_notification_card_image(
     img = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
 
-    # Outer card body
+    # Outer 45-degree chamfered card body (top-right and bottom-left cut corners)
     pad = 4 * scale
-    radius = 14 * scale
-    draw.rounded_rectangle(
-        [pad, pad, cw - pad, ch - pad],
-        radius=radius,
-        fill=(15, 23, 42, 246),
-        outline=(accent[0], accent[1], accent[2], 190),
+    cut = 16 * scale
+    x1, y1, x2, y2 = pad, pad, cw - pad, ch - pad
+    pts = [
+        (x1, y1),
+        (x2 - cut, y1),
+        (x2, y1 + cut),
+        (x2, y2),
+        (x1 + cut, y2),
+        (x1, y2 - cut),
+    ]
+    draw.polygon(pts, fill=(14, 14, 17, 248))
+    draw.line(
+        pts + [pts[0]],
+        fill=(accent[0], accent[1], accent[2], 225),
         width=2 * scale,
+        joint="curve",
     )
 
-    # Left vertical glow stripe
-    stripe_x = pad + 12 * scale
-    draw.rounded_rectangle(
-        [stripe_x, pad + 14 * scale, stripe_x + 5 * scale, ch - pad - 14 * scale],
-        radius=3 * scale,
+    # Left vertical tactile glow bar
+    stripe_x = pad + 13 * scale
+    draw.rectangle(
+        [stripe_x, pad + 14 * scale, stripe_x + 4 * scale, ch - pad - 18 * scale],
         fill=(accent[0], accent[1], accent[2], 255),
     )
 
     f_badge = _load_toast_font(11 * scale, bold=True)
     f_title = _load_toast_font(16 * scale, bold=True)
-    f_detail = _load_toast_font(13 * scale, bold=False)
-    f_hint = _load_toast_font(11 * scale, bold=False)
+    f_detail = _load_toast_font(12.5 * scale, bold=False)
+    f_hint = _load_toast_font(10.5 * scale, bold=True)
 
-    tx = stripe_x + 16 * scale
+    tx = stripe_x + 15 * scale
     max_tw = (cw - pad - 18 * scale) - tx
 
-    # Top badge + dismiss hint
+    # Top badge + 12-hour AM/PM local clock stamp
     draw.text(
         (tx, pad + 13 * scale),
         payload.badge.upper(),
         font=f_badge,
         fill=(accent[0], accent[1], accent[2], 255),
     )
-    hint = "Click to dismiss"
+    try:
+        local_dt = datetime.fromisoformat(payload.timestamp_utc).astimezone()
+    except Exception:
+        local_dt = datetime.now().astimezone()
+    clock_12h = format_hhmm_12h(f"{local_dt.hour:02d}:{local_dt.minute:02d}")
+    hint = f"{clock_12h}  •  DISMISS"
     hw = int(draw.textlength(hint, font=f_hint))
     draw.text(
-        (cw - pad - 16 * scale - hw, pad + 13 * scale),
+        (cw - pad - 18 * scale - hw, pad + 14 * scale),
         hint,
         font=f_hint,
-        fill=(100, 116, 139, 210),
+        fill=(161, 161, 170, 215),
     )
 
     # Main Title
@@ -143,7 +157,7 @@ def render_notification_card_image(
         (tx, pad + 35 * scale),
         _trim_line(draw, payload.title, f_title, max_tw),
         font=f_title,
-        fill=(248, 250, 252, 255),
+        fill=(250, 250, 250, 255),
     )
 
     # Detail Line
@@ -151,7 +165,7 @@ def render_notification_card_image(
         (tx, pad + 64 * scale),
         _trim_line(draw, payload.detail, f_detail, max_tw),
         font=f_detail,
-        fill=(203, 213, 225, 240),
+        fill=(212, 212, 216, 240),
     )
 
     return img.resize((width, height), Image.Resampling.LANCZOS)

@@ -56,9 +56,9 @@ DWMWA_USE_IMMERSIVE_DARK_MODE = 20
 DWMWA_CAPTION_COLOR = 35
 DWMWA_TEXT_COLOR = 36
 
-# Win32 COLORREF uses 0x00BBGGRR byte order: #0f172a -> R=0x0F, G=0x17, B=0x2A
-COLORREF_DARK_SLATE = 0x002A170F
-COLORREF_LIGHT_TEXT = 0x00F9F5F1
+# Win32 COLORREF uses 0x00BBGGRR byte order: #09090B -> R=0x09, G=0x09, B=0x0B
+COLORREF_DARK_SLATE = 0x000B0909
+COLORREF_LIGHT_TEXT = 0x00FAFAFA
 
 
 def configure_desktop_logging(log_path: Optional[Path] = None) -> logging.Logger:
@@ -669,10 +669,25 @@ class AirlockDesktopApp:
 
             apply_dark_titlebar(self.window)
             dom_probe = self.window.evaluate_js(
-                "document.title + '|' + (document.querySelector('h1') ? document.querySelector('h1').innerText : '')"
+                """
+                (function() {
+                    var title = document.title || '';
+                    var h1 = document.querySelector('h1') ? document.querySelector('h1').innerText : '';
+                    var canvas = document.getElementById('halftone-canvas');
+                    var hasCanvas = !!(canvas && canvas.width > 0 && canvas.height > 0);
+                    var gutter = document.getElementById('cal-time-gutter');
+                    var has12h = !!(gutter && gutter.innerText.indexOf('12:00 AM') !== -1);
+                    return [title, h1, hasCanvas ? 'CANVAS_OK' : 'NO_CANVAS', has12h ? '12H_OK' : 'NO_12H'].join('|');
+                })()
+                """
             )
             self.logger.info("Desktop WebView2 DOM probe result: %s", dom_probe)
-            if not isinstance(dom_probe, str) or "AIRLOCK" not in dom_probe.upper():
+            if (
+                not isinstance(dom_probe, str)
+                or "AIRLOCK" not in dom_probe.upper()
+                or "CANVAS_OK" not in dom_probe
+                or "12H_OK" not in dom_probe
+            ):
                 self.logger.error("DESKTOP_VERIFY_FAILED: Unexpected DOM probe %r", dom_probe)
                 return
 

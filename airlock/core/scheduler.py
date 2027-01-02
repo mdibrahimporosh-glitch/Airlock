@@ -31,6 +31,8 @@ from airlock.core.models import (
     ScheduleCreate,
     ScheduleUpdate,
     TargetType,
+    format_dt_12h,
+    format_hhmm_12h,
     normalize_list_items,
 )
 from airlock.core.notifier import PopupNotifier
@@ -69,6 +71,11 @@ def _schedule_duration_seconds(schedule: Schedule) -> int:
 def _format_minutes_brief(seconds: float) -> str:
     mins = max(1, int(round(seconds / 60.0)))
     hrs, rem_m = divmod(mins, 60)
+    days, rem_h = divmod(hrs, 24)
+    if days > 0 and rem_h > 0:
+        return f"{days}d {rem_h}h"
+    if days > 0:
+        return f"{days}d"
     if hrs > 0 and rem_m > 0:
         return f"{hrs}h {rem_m}m"
     if hrs > 0:
@@ -226,6 +233,8 @@ class SchedulerEngine:
                     now_local=self._local_clock(),
                     theme=settings.wallpaper_theme,
                     custom_image_path=settings.wallpaper_custom_image,
+                    glass_opacity=settings.wallpaper_glass_opacity,
+                    panel_position=settings.wallpaper_panel_position,
                     apply_os=should_apply,
                 )
             except Exception as exc:
@@ -467,9 +476,10 @@ class SchedulerEngine:
             )
             locked_until: Optional[str] = None
             if blocking_active and overall_remaining is not None:
-                locked_until = (
-                    now_local + timedelta(seconds=overall_remaining)
-                ).strftime("%H:%M")
+                locked_until = format_dt_12h(
+                    now_local + timedelta(seconds=overall_remaining),
+                    reference_dt=now_local,
+                )
 
             autostart_on = (
                 self.autostart_manager.is_enabled()
@@ -506,10 +516,11 @@ class SchedulerEngine:
                     dur_lbl = _format_minutes_brief(
                         sched_rem if sched_rem is not None else _schedule_duration_seconds(sched)
                     )
+                    win_12h = f"{format_hhmm_12h(sched.start_time)} – {format_hhmm_12h(sched.end_time)}"
                     if sched.is_break:
                         self.notifier.notify_break_started(
                             break_name=sched.task_name,
-                            duration_label=dur_lbl,
+                            duration_label=f"{dur_lbl} • {win_12h}",
                             next_task=next_task,
                         )
                     else:
@@ -520,7 +531,7 @@ class SchedulerEngine:
                         ]
                         self.notifier.notify_focus_started(
                             task_name=sched.task_name,
-                            duration_label=dur_lbl,
+                            duration_label=f"{win_12h} ({dur_lbl})",
                             rule_summary=", ".join(list_names) or "Focus Policy",
                         )
 
@@ -584,6 +595,16 @@ class SchedulerEngine:
                     payload.autostart_enabled
                 )
 
+            next_custom_img: Optional[str]
+            if payload.wallpaper_custom_image == "":
+                next_custom_img = None
+            elif payload.wallpaper_custom_image is not None:
+                next_custom_img = payload.wallpaper_custom_image
+            elif payload.wallpaper_theme == "earth_space":
+                next_custom_img = None
+            else:
+                next_custom_img = current.wallpaper_custom_image
+
             merged = AppSettings(
                 strict_mode=(
                     payload.strict_mode
@@ -601,10 +622,16 @@ class SchedulerEngine:
                     if payload.wallpaper_theme is not None
                     else current.wallpaper_theme
                 ),
-                wallpaper_custom_image=(
-                    payload.wallpaper_custom_image
-                    if payload.wallpaper_custom_image is not None
-                    else current.wallpaper_custom_image
+                wallpaper_custom_image=next_custom_img,
+                wallpaper_glass_opacity=(
+                    payload.wallpaper_glass_opacity
+                    if payload.wallpaper_glass_opacity is not None
+                    else current.wallpaper_glass_opacity
+                ),
+                wallpaper_panel_position=(
+                    payload.wallpaper_panel_position
+                    if payload.wallpaper_panel_position is not None
+                    else current.wallpaper_panel_position
                 ),
                 alerts_enabled=(
                     payload.alerts_enabled
@@ -626,6 +653,8 @@ class SchedulerEngine:
                         payload.wallpaper_enabled is True
                         or payload.wallpaper_theme is not None
                         or payload.wallpaper_custom_image is not None
+                        or payload.wallpaper_glass_opacity is not None
+                        or payload.wallpaper_panel_position is not None
                     )
                 ):
                     self.refresh_wallpaper(force_apply_os=True)
@@ -801,9 +830,14 @@ class SchedulerEngine:
             if self.notifier is not None:
                 lists_by_id = {rl.id: rl for rl in self.db.list_rule_lists()}
                 names = [lists_by_id[lid].name for lid in qb.list_ids if lid in lists_by_id]
+                until_suffix = (
+                    f" (Until {status.locked_until_local})"
+                    if status.locked_until_local
+                    else ""
+                )
                 self.notifier.notify_focus_started(
                     task_name=qb.task_name,
-                    duration_label=_format_minutes_brief(float(qb.duration_seconds)),
+                    duration_label=f"{_format_minutes_brief(float(qb.duration_seconds))}{until_suffix}",
                     rule_summary=", ".join(names) or "Quick Focus Lock",
                 )
 

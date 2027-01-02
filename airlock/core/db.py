@@ -221,12 +221,29 @@ class Database:
                 continue
 
         default_strict = not bool(config.DEV_MODE)
+        default_theme = (
+            "custom_image"
+            if config.resolve_bundled_custom_wallpaper() is not None
+            else "midnight_slate"
+        )
+        raw_opacity = raw_map.get("wallpaper_glass_opacity", 0.78)
+        try:
+            opacity_val = max(0.25, min(0.98, float(raw_opacity)))
+        except (TypeError, ValueError):
+            opacity_val = 0.78
+
+        pos_val = str(raw_map.get("wallpaper_panel_position", "right_panel")).strip().lower()
+        if pos_val not in ("right_panel", "top_right"):
+            pos_val = "right_panel"
+
         return AppSettings(
             strict_mode=bool(raw_map.get("strict_mode", default_strict)),
             autostart_enabled=bool(raw_map.get("autostart_enabled", False)),
             wallpaper_enabled=bool(raw_map.get("wallpaper_enabled", True)),
-            wallpaper_theme=str(raw_map.get("wallpaper_theme", "midnight_slate")),
+            wallpaper_theme=str(raw_map.get("wallpaper_theme", default_theme)),
             wallpaper_custom_image=raw_map.get("wallpaper_custom_image"),
+            wallpaper_glass_opacity=opacity_val,
+            wallpaper_panel_position=pos_val,  # type: ignore[arg-type]
             alerts_enabled=bool(raw_map.get("alerts_enabled", True)),
         )
 

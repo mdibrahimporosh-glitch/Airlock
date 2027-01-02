@@ -1,10 +1,13 @@
-"""Strict Pydantic v2 data models and validation schemas for Airlock v1.0."""
+"""Strict Pydantic v2 data models, 12h AM/PM formatters, and `.lnk` shortcut resolution for Airlock."""
 
 from __future__ import annotations
 
+from datetime import datetime
 import ntpath
+from pathlib import Path
 import posixpath
 import re
+import struct
 from enum import Enum
 from typing import Literal, Optional
 
@@ -15,22 +18,260 @@ from airlock.core.domain_matcher import normalize_pattern
 _TIME_HHMM_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
 _HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 _APP_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._+\- ()]{0,120}\.exe$")
+_EXE_TOKEN_RE = re.compile(r"([A-Za-z0-9][A-Za-z0-9._+\- ()]{0,118}\.exe)", re.IGNORECASE)
+_PROCESS_START_RE = re.compile(
+    r"--processStart\s+(?:\"([^\"]+\.exe)\"|'([^']+\.exe)'|([^\s\"']+\.exe))",
+    re.IGNORECASE,
+)
 
 ALLOWED_WALLPAPER_THEMES = {
+    "earth_space",
+    "custom_image",
     "midnight_slate",
     "deep_obsidian",
     "nordic_indigo",
     "emerald_focus",
-    "custom_image",
 }
+
+ALLOWED_WALLPAPER_POSITIONS = {
+    "right_panel",
+    "top_right",
+}
+
+_LNK_HEADER_MAGIC = b"\x4c\x00\x00\x00"
+_LNK_CLSID = bytes.fromhex("0114020000000000c000000000000046")
+_SKIP_UPDATER_EXES = {"update.exe", "squirrel.exe", "cmd.exe", "powershell.exe", "conhost.exe"}
+
+
+def format_hhmm_12h(hhmm: str) -> str:
+    """Convert a 24-hour `'HH:MM'` string into human-friendly 12-hour `'h:mm AM/PM'` format.
+
+    Examples:
+        '00:00' -> '12:00 AM'
+        '06:00' -> '6:00 AM'
+        '12:00' -> '12:00 PM'
+        '13:05' -> '1:05 PM'
+        '21:30' -> '9:30 PM'
+    """
+    cleaned = (hhmm or "").strip()
+    if cleaned == "24:00":
+        return "12:00 AM"
+    if ":" not in cleaned:
+        return cleaned
+    parts = cleaned.split(":", 1)
+    try:
+        hour24 = int(parts[0]) % 24
+        minute = int(parts[1][:2])
+    except ValueError:
+        return cleaned
+    ampm = "AM" if hour24 < 12 else "PM"
+    hour12 = hour24 % 12 or 12
+    return f"{hour12}:{minute:02d} {ampm}"
+
+
+def format_dt_12h(dt: datetime, *, reference_dt: Optional[datetime] = None) -> str:
+    """Format a datetime in relatable 12-hour AM/PM format (adding weekday/date if on another day)."""
+    time_part = format_hhmm_12h(f"{dt.hour:02d}:{dt.minute:02d}")
+    if reference_dt is not None and dt.date() != reference_dt.date():
+        day_abbr = dt.strftime("%a, %b")
+        return f"{day_abbr} {dt.day} at {time_part}"
+    return time_part
+
+
+def _read_cstring_ansi(buf: bytes, offset: int) -> str:
+    if offset <= 0 or offset >= len(buf):
+        return ""
+    end = buf.find(b"\x00", offset)
+    raw = buf[offset:] if end == -1 else buf[offset:end]
+    return raw.decode("cp1252", errors="ignore").strip()
+
+
+def _read_cstring_utf16le(buf: bytes, offset: int) -> str:
+    if offset <= 0 or offset + 1 >= len(buf):
+        return ""
+    pos = offset
+    chars: list[bytes] = []
+    while pos + 1 < len(buf):
+        pair = buf[pos : pos + 2]
+        if pair == b"\x00\x00":
+            break
+        chars.append(pair)
+        pos += 2
+    return b"".join(chars).decode("utf-16le", errors="ignore").strip()
+
+
+def _clean_strict_exe_basename(candidate: str) -> str:
+    if not candidate:
+        return ""
+    cleaned = candidate.strip().strip('"').strip("'")
+    base = ntpath.basename(cleaned)
+    base = posixpath.basename(base).strip().lower()
+    if not base.endswith(".exe"):
+        return ""
+    if any(ch in base for ch in ("/", "\\", ":", "*", "?", '"', "<", ">", "|")) or any(
+        ord(ch) < 32 for ch in base
+    ):
+        return ""
+    return base if _APP_NAME_RE.match(base) else ""
+
+
+def resolve_lnk_bytes(data: bytes, fallback_filename: str = "") -> str:
+    """Resolve a Windows Shell Link (`.lnk` `[MS-SHLLINK]`) binary buffer to its target `.exe` name.
+
+    Handles standard `LinkInfo` local/Unicode base paths, Squirrel/Electron launcher
+    arguments (`Update.exe --processStart Discord.exe`), `StringData` relative paths,
+    and Shell Item IDList / raw UTF-16LE & ANSI path extraction.
+    """
+    if not isinstance(data, (bytes, bytearray)) or len(data) < 76:
+        return ""
+    buf = bytes(data)
+    if buf[:4] != _LNK_HEADER_MAGIC or buf[4:20] != _LNK_CLSID:
+        return ""
+
+    link_flags = struct.unpack_from("<I", buf, 0x14)[0]
+    has_id_list = bool(link_flags & 0x00000001)
+    has_link_info = bool(link_flags & 0x00000002)
+    has_name = bool(link_flags & 0x00000004)
+    has_rel_path = bool(link_flags & 0x00000008)
+    has_working_dir = bool(link_flags & 0x00000010)
+    has_arguments = bool(link_flags & 0x00000020)
+    is_unicode = bool(link_flags & 0x00000080)
+
+    cursor = 76
+    idlist_bytes = b""
+    if has_id_list and cursor + 2 <= len(buf):
+        idlist_size = struct.unpack_from("<H", buf, cursor)[0]
+        cursor += 2
+        idlist_bytes = buf[cursor : min(len(buf), cursor + idlist_size)]
+        cursor += idlist_size
+
+    primary_exe = ""
+    if has_link_info and cursor + 28 <= len(buf):
+        li_start = cursor
+        li_size, li_hdr_size, li_flags = struct.unpack_from("<III", buf, li_start)
+        if li_size >= 28 and li_start + li_size <= len(buf):
+            li_buf = buf[li_start : li_start + li_size]
+            if li_flags & 0x00000001:  # VolumeIDAndLocalBasePath
+                local_base_off = struct.unpack_from("<I", li_buf, 16)[0]
+                common_suffix_off = struct.unpack_from("<I", li_buf, 24)[0]
+                full_path = ""
+                if li_hdr_size >= 0x24 and len(li_buf) >= 36:
+                    u_base_off, u_suffix_off = struct.unpack_from("<II", li_buf, 28)
+                    u_base = _read_cstring_utf16le(li_buf, u_base_off)
+                    u_suffix = _read_cstring_utf16le(li_buf, u_suffix_off)
+                    if u_base:
+                        full_path = f"{u_base}\\{u_suffix}" if u_suffix else u_base
+                if not full_path:
+                    a_base = _read_cstring_ansi(li_buf, local_base_off)
+                    a_suffix = _read_cstring_ansi(li_buf, common_suffix_off)
+                    if a_base:
+                        full_path = f"{a_base}\\{a_suffix}" if a_suffix else a_base
+                primary_exe = _clean_strict_exe_basename(full_path)
+        if li_size > 0:
+            cursor = li_start + li_size
+
+    # Parse StringData sections (Name, RelativePath, WorkingDir, Arguments)
+    def _read_counted_string(pos: int) -> tuple[str, int]:
+        if pos + 2 > len(buf):
+            return "", len(buf)
+        char_count = struct.unpack_from("<H", buf, pos)[0]
+        pos += 2
+        byte_len = char_count * 2 if is_unicode else char_count
+        chunk = buf[pos : min(len(buf), pos + byte_len)]
+        pos += byte_len
+        txt = (
+            chunk.decode("utf-16le", errors="ignore")
+            if is_unicode
+            else chunk.decode("cp1252", errors="ignore")
+        )
+        return txt.strip(), pos
+
+    rel_path_str = ""
+    args_str = ""
+    if has_name:
+        _, cursor = _read_counted_string(cursor)
+    if has_rel_path:
+        rel_path_str, cursor = _read_counted_string(cursor)
+    if has_working_dir:
+        _, cursor = _read_counted_string(cursor)
+    if has_arguments:
+        args_str, cursor = _read_counted_string(cursor)
+
+    # Handle Squirrel/Discord/Slack shortcuts (`Update.exe --processStart Discord.exe`)
+    if args_str:
+        m = _PROCESS_START_RE.search(args_str)
+        if m:
+            arg_exe = _clean_strict_exe_basename(m.group(1) or m.group(2) or m.group(3) or "")
+            if arg_exe:
+                return arg_exe
+        if primary_exe in _SKIP_UPDATER_EXES:
+            for m_tok in _EXE_TOKEN_RE.finditer(args_str):
+                cand = _clean_strict_exe_basename(m_tok.group(1))
+                if cand and cand not in _SKIP_UPDATER_EXES:
+                    return cand
+
+    if primary_exe and primary_exe not in _SKIP_UPDATER_EXES:
+        return primary_exe
+
+    if rel_path_str:
+        rel_exe = _clean_strict_exe_basename(rel_path_str)
+        if rel_exe and rel_exe not in _SKIP_UPDATER_EXES:
+            return rel_exe
+
+    # Scan IDList and remaining buffer (UTF-16LE and ASCII) for `.exe` filenames
+    for region in (idlist_bytes, buf[76:]):
+        if not region:
+            continue
+        for decoded in (
+            region.decode("utf-16le", errors="ignore"),
+            region.decode("latin-1", errors="ignore"),
+        ):
+            matches = [
+                _clean_strict_exe_basename(m.group(1))
+                for m in _EXE_TOKEN_RE.finditer(decoded)
+            ]
+            valid = [m for m in matches if m and m not in _SKIP_UPDATER_EXES]
+            if valid:
+                return valid[-1]
+            if matches and matches[-1]:
+                primary_exe = primary_exe or matches[-1]
+
+    if primary_exe:
+        return primary_exe
+
+    # Last-resort fallback: derive clean executable stem from shortcut filename if safe
+    if fallback_filename and fallback_filename.lower().endswith(".lnk"):
+        stem = Path(fallback_filename).stem.strip()
+        cand = _clean_strict_exe_basename(f"{stem}.exe")
+        if cand:
+            return cand
+    return ""
+
+
+def resolve_lnk_file(path: Path | str) -> str:
+    """Read a `.lnk` file on disk and resolve its target lowercase `<name>.exe`."""
+    p = Path(path)
+    if not p.exists() or not p.is_file():
+        return ""
+    try:
+        raw = p.read_bytes()
+    except OSError:
+        return ""
+    return resolve_lnk_bytes(raw, fallback_filename=p.name)
 
 
 def normalize_app_name(raw: str) -> str:
-    """Normalize a Windows executable name or full path to a lowercase `<name>.exe`."""
+    """Normalize a Windows executable name, `.exe` path, or existing `.lnk` shortcut to `<name>.exe`."""
     if not isinstance(raw, str):
         return ""
     cleaned = raw.strip().strip('"').strip("'")
     if not cleaned:
+        return ""
+
+    if cleaned.lower().endswith(".lnk"):
+        resolved = resolve_lnk_file(cleaned)
+        if resolved:
+            return resolved
         return ""
 
     base = ntpath.basename(cleaned)
@@ -38,7 +279,7 @@ def normalize_app_name(raw: str) -> str:
     if not base or base in (".", ".."):
         return ""
 
-    if any(ch in base for ch in ('/', '\\', ':', '*', '?', '"', '<', '>', '|')) or any(
+    if any(ch in base for ch in ("/", "\\", ":", "*", "?", '"', "<", ">", "|")) or any(
         ord(ch) < 32 for ch in base
     ):
         return ""
@@ -300,7 +541,7 @@ class QuickBlockCreate(BaseModel):
             self.duration_seconds = max(1, int(round(self.duration_minutes * 60)))
 
         assert self.duration_seconds is not None
-        max_seconds = 7 * 24 * 3600
+        max_seconds = 30 * 24 * 3600
         if not (1 <= self.duration_seconds <= max_seconds):
             raise ValueError(f"duration_seconds must be between 1 and {max_seconds}.")
 
@@ -333,8 +574,8 @@ class QuickBlockExtend(BaseModel):
         if self.extra_seconds is None and self.extra_minutes is not None:
             self.extra_seconds = max(1, int(round(self.extra_minutes * 60)))
         assert self.extra_seconds is not None
-        if self.extra_seconds <= 0 or self.extra_seconds > 7 * 24 * 3600:
-            raise ValueError("Extension must be between 1 second and 7 days.")
+        if self.extra_seconds <= 0 or self.extra_seconds > 30 * 24 * 3600:
+            raise ValueError("Extension must be between 1 second and 30 days.")
         return self
 
 
@@ -355,8 +596,10 @@ class AppSettings(BaseModel):
     strict_mode: bool = True
     autostart_enabled: bool = False
     wallpaper_enabled: bool = True
-    wallpaper_theme: str = "midnight_slate"
+    wallpaper_theme: str = "custom_image"
     wallpaper_custom_image: Optional[str] = None
+    wallpaper_glass_opacity: float = 0.78
+    wallpaper_panel_position: Literal["right_panel", "top_right"] = "right_panel"
     alerts_enabled: bool = True
 
 
@@ -368,6 +611,8 @@ class AppSettingsUpdate(BaseModel):
     wallpaper_enabled: Optional[bool] = None
     wallpaper_theme: Optional[str] = None
     wallpaper_custom_image: Optional[str] = None
+    wallpaper_glass_opacity: Optional[float] = Field(default=None, ge=0.25, le=0.98)
+    wallpaper_panel_position: Optional[Literal["right_panel", "top_right"]] = None
     alerts_enabled: Optional[bool] = None
 
     @field_validator("wallpaper_theme")
